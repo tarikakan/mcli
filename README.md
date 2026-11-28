@@ -120,11 +120,12 @@ mcli --codex --gpt-5.6-sol --claude --opus --discuss --rounds 3 "investigate the
 mcli --claude --opus --claude --sonnet --discuss "compare these two proofs"
 ```
 
-**How Agent Discussion works (opt-in):**
-- **Round 1 (Independent Analysis):** Each selected firm/model investigates the prompt independently so there is no anchoring bias.
-- **Round 2..N (Peer Discussion):** Each agent reads the other agents' previous responses, challenges gaps/errors, incorporates valid points, and refines its answer.
-- **Final Synthesis:** Produces a consolidated consensus summary (points of agreement, key disagreements, and final answer). Skip with `--no-synthesis`.
-- **Toggleable default:** Use `/discuss on` (or `/discuss rounds 3`) inside the TUI, or set `"agentDiscussion": true` in `~/.mcli/config.json`. Override per job with `--discuss` / `--agent discussion` or `--no-discuss`.
+- **How Agent Discussion works (opt-in):**
+  - **Round 1 (Independent Analysis):** Each selected firm/model investigates the prompt independently so there is no anchoring bias.
+  - **Live Mid-Discussion Decisions & Steering:** If an agent (such as Codex) pauses to present selectable options (`basic`/`standard`/`advanced`/...) or asks to confirm an assumption, `mcli` pauses between rounds with an interactive **Decision / Option Picker** (`↑`/`↓` or `1`–`9` + optional confirmation note + `Enter`), immediately retries that agent with your choice, and carries your decision into Round 2 and Final Synthesis — **without interrupting the discussion**. You can also type a steering note + `Enter` while agents are streaming to queue guidance for the next round!
+  - **Round 2..N (Peer Discussion):** Each agent reads the other agents' previous responses (and any user decisions), challenges gaps/errors, incorporates valid points, and refines its answer.
+  - **Final Synthesis:** Produces a consolidated consensus summary (points of agreement, key disagreements, and final answer). Skip with `--no-synthesis`.
+  - **Toggleable default:** Use `/discuss on` (or `/discuss rounds 3`) inside the TUI, or set `"agentDiscussion": true` in `~/.mcli/config.json`. Override per job with `--discuss` / `--agent discussion` or `--no-discuss`.
 
 ### Unified Cross-CLI Skills (`--skills`, `--skill`, `$<name>`)
 

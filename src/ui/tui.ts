@@ -25,6 +25,12 @@ import {
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
 import {
+  detectUserQuestion,
+  formatUserClarificationBlock,
+  summarizeUserDecision,
+} from "../user-input.ts";
+import type { DetectedUserQuestion, UserInputResponse } from "../user-input.ts";
+import {
   buildPromptWithContext,
   buildSharedContextBlock,
   createMessageId,
@@ -207,6 +213,17 @@ interface PendingApprovalState {
   resolve: (decision: PermissionApprovalDecision) => void;
 }
 
+interface PendingUserInputState {
+  agent: AgentId;
+  participantLabel: string;
+  roundLabel?: string;
+  question: DetectedUserQuestion;
+  selectedIndex: number;
+  noteInput: string;
+  noteCursor: number;
+  resolve: (response: UserInputResponse) => void;
+}
+
 export class UnifiedChatTui {
   private config: McliConfig;
   private session: SessionData;
@@ -263,6 +280,9 @@ export class UnifiedChatTui {
   private availableSkills: SkillInfo[] = [];
   private modelPicker: ModelPickerState | null = null;
   private pendingApproval: PendingApprovalState | null = null;
+  private pendingUserInput: PendingUserInputState | null = null;
+  private activeDiscussionRunning = false;
+  private queuedSteeringNotes: string[] = [];
   private renderScheduled = false;
   private running = false;
   private resolveExit: (() => void) | null = null;
@@ -561,6 +581,11 @@ export class UnifiedChatTui {
       const resolvePending = this.pendingApproval.resolve;
       this.pendingApproval = null;
       resolvePending("decline");
+    }
+    if (this.pendingUserInput) {
+      const resolvePending = this.pendingUserInput.resolve;
+      this.pendingUserInput = null;
+      resolvePending({ skipped: true });
     }
     if (this.activeController) {
       this.activeController.abort();
@@ -959,9 +984,221 @@ export class UnifiedChatTui {
     }
   }
 
+  private requestUserInput(info: {
+    agent: AgentId;
+    participantLabel: string;
+    roundLabel?: string;
+    question: DetectedUserQuestion;
+  }): Promise<UserInputResponse> {
+    return new Promise((resolve) => {
+      this.pendingUserInput = {
+        agent: info.agent,
+        participantLabel: info.participantLabel,
+        roundLabel: info.roundLabel,
+        question: info.question,
+        selectedIndex: info.question.recommendedIndex ?? 0,
+        noteInput: "",
+        noteCursor: 0,
+        resolve: (response) => {
+          this.pendingUserInput = null;
+          if (response.skipped) {
+            this.setNotice(`Skipped prompt from ${info.participantLabel} — continuing.`, 3000);
+          } else {
+            this.setNotice(
+              `Sent decision (${summarizeUserDecision(response)}) — continuing ${info.participantLabel}…`,
+              3800,
+            );
+          }
+          this.scheduleRender();
+          resolve(response);
+        },
+      };
+      this.scrollOffset = 0;
+      if (process.stdout.isTTY) {
+        process.stdout.write("\x07");
+      }
+      this.scheduleRender();
+    });
+  }
+
+  private handleUserInputChunk(chunk: string): void {
+    const state = this.pendingUserInput;
+    if (!state) return;
+
+    const opts = state.question.options;
+    let i = 0;
+    while (i < chunk.length) {
+      const ch = chunk[i];
+
+      if (ch === "\x1b") {
+        const rest = chunk.slice(i);
+
+        // Strip bracketed paste wrappers and paste into noteInput
+        if (rest.startsWith("\x1b[200~")) {
+          const endIdx = rest.indexOf("\x1b[201~", 6);
+          const rawPaste = endIdx !== -1 ? rest.slice(6, endIdx) : rest.slice(6);
+          const clean = rawPaste.replace(/[\r\n]+/g, " ").replace(/\t/g, "  ");
+          if (clean) {
+            state.noteInput =
+              state.noteInput.slice(0, state.noteCursor) + clean + state.noteInput.slice(state.noteCursor);
+            state.noteCursor += clean.length;
+            this.scheduleRender();
+          }
+          i += endIdx !== -1 ? endIdx + 6 : rest.length;
+          continue;
+        }
+
+        // Mouse wheel scrolls conversation viewport above
+        const mouse = parseMouseSequence(rest);
+        if (mouse) {
+          if (mouse.wheel === "up") this.scrollChat(3);
+          else if (mouse.wheel === "down") this.scrollChat(-3);
+          i += mouse.length;
+          continue;
+        }
+
+        const csi = rest.match(/^\x1b\[([0-9;]*[A-Za-z~])/);
+        if (csi) {
+          const seq = csi[1];
+          if ((seq === "A" || seq === "Z") && opts.length > 0) {
+            state.selectedIndex = (state.selectedIndex - 1 + opts.length) % opts.length;
+          } else if (seq === "B" && opts.length > 0) {
+            state.selectedIndex = (state.selectedIndex + 1) % opts.length;
+          } else if (seq === "D") {
+            if (state.noteCursor > 0) state.noteCursor--;
+          } else if (seq === "C") {
+            if (state.noteCursor < state.noteInput.length) state.noteCursor++;
+          } else if (seq === "H" || seq === "1~") {
+            state.noteCursor = 0;
+          } else if (seq === "F" || seq === "4~") {
+            state.noteCursor = state.noteInput.length;
+          } else if (seq === "3~") {
+            if (state.noteCursor < state.noteInput.length) {
+              state.noteInput =
+                state.noteInput.slice(0, state.noteCursor) + state.noteInput.slice(state.noteCursor + 1);
+            }
+          } else if (seq === "5~") {
+            this.scrollChat(Math.max(4, Math.floor(this.lastViewportHeight * 0.75)));
+          } else if (seq === "6~") {
+            this.scrollChat(-Math.max(4, Math.floor(this.lastViewportHeight * 0.75)));
+          }
+          this.scheduleRender();
+          i += csi[0].length;
+          continue;
+        }
+
+        // Plain Esc -> skip without interrupting discussion
+        state.resolve({ skipped: true });
+        return;
+      }
+
+      if (ch === "\x03") {
+        state.resolve({ skipped: true });
+        if (this.activeController) {
+          this.activeController.abort();
+        }
+        return;
+      }
+
+      if (ch === "\r" || ch === "\n") {
+        const selectedOption = opts.length > 0 ? opts[state.selectedIndex] : undefined;
+        const note = state.noteInput.trim() || undefined;
+        state.resolve({ selectedOption, note });
+        return;
+      }
+
+      if (ch === "\t" && opts.length > 0) {
+        state.selectedIndex = (state.selectedIndex + 1) % opts.length;
+        this.scheduleRender();
+        i++;
+        continue;
+      }
+
+      if (ch === "\x7f" || ch === "\b") {
+        if (state.noteCursor > 0) {
+          state.noteInput =
+            state.noteInput.slice(0, state.noteCursor - 1) + state.noteInput.slice(state.noteCursor);
+          state.noteCursor--;
+          this.scheduleRender();
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === "\x01") {
+        state.noteCursor = 0;
+        this.scheduleRender();
+        i++;
+        continue;
+      }
+      if (ch === "\x05") {
+        state.noteCursor = state.noteInput.length;
+        this.scheduleRender();
+        i++;
+        continue;
+      }
+      if (ch === "\x15") {
+        state.noteInput = state.noteInput.slice(state.noteCursor);
+        state.noteCursor = 0;
+        this.scheduleRender();
+        i++;
+        continue;
+      }
+      if (ch === "\x17") {
+        const before = state.noteInput.slice(0, state.noteCursor);
+        const trimmed = before.replace(/\S+\s*$/, "");
+        state.noteInput = trimmed + state.noteInput.slice(state.noteCursor);
+        state.noteCursor = trimmed.length;
+        this.scheduleRender();
+        i++;
+        continue;
+      }
+      if (ch === "\x16") {
+        const clip = readFromClipboard();
+        if (clip) {
+          const clean = clip.replace(/[\r\n]+/g, " ").replace(/\t/g, "  ");
+          state.noteInput =
+            state.noteInput.slice(0, state.noteCursor) + clean + state.noteInput.slice(state.noteCursor);
+          state.noteCursor += clean.length;
+          this.scheduleRender();
+        }
+        i++;
+        continue;
+      }
+
+      // Quick 1..9 option select when note field is still empty
+      if (
+        opts.length > 0 &&
+        state.noteInput.length === 0 &&
+        ch >= "1" &&
+        ch <= "9"
+      ) {
+        const idx = Number.parseInt(ch, 10) - 1;
+        if (idx >= 0 && idx < opts.length) {
+          state.selectedIndex = idx;
+          this.scheduleRender();
+          i++;
+          continue;
+        }
+      }
+
+      if (ch >= " ") {
+        state.noteInput =
+          state.noteInput.slice(0, state.noteCursor) + ch + state.noteInput.slice(state.noteCursor);
+        state.noteCursor += ch.length;
+        this.scheduleRender();
+      }
+      i++;
+    }
+  }
+
   private handleInputChunk(chunk: string): void {
     if (this.pendingApproval) {
       this.handleApprovalChunk(chunk);
+      return;
+    }
+    if (this.pendingUserInput) {
+      this.handleUserInputChunk(chunk);
       return;
     }
     if (this.modelPicker) {
@@ -1399,6 +1636,14 @@ export class UnifiedChatTui {
     }
 
     if (this.activeController) {
+      if (this.activeDiscussionRunning) {
+        this.queuedSteeringNotes.push(trimmed);
+        this.setNotice(
+          `✎ Queued note for next discussion round (${this.queuedSteeringNotes.length} pending — current round continues uninterrupted).`,
+          4200,
+        );
+        return;
+      }
       this.setNotice("An agent is currently streaming. Press Ctrl+C or Esc to cancel first.", 2500);
       this.input = raw;
       this.cursor = raw.length;
@@ -1483,6 +1728,7 @@ export class UnifiedChatTui {
             "**Slash Commands:**",
             "- `/perm [read-only|edit|full]` — control headless tool permissions across all CLIs (`edit` allows file writes; `full`/`--yolo` also allows shell commands like `cp`, `pdflatex`, `npm test`)",
             "- `/allow [list|<dir>|remove <dir>|clear]` — grant read/write access to external directories outside cwd (passed as `--add-dir` to Claude, Codex & Agy); agents requesting external paths mid-discussion also trigger a live `[Y]/[A]/[N]` approval prompt",
+            "- **Live Option Picker & Mid-Discussion Steering:** When an agent offers choices (`basic`/`standard`/...) or asks to confirm before proceeding, `mcli` pauses between rounds with an interactive option picker (`↑`/`↓` or `1`–`9` + optional note + `Enter`) and resumes immediately without cancelling. You can also type a note + `Enter` while a discussion is streaming to queue guidance for the next round!",
             "- `/skills` or `--skills` — list all skills from Claude, Codex, Agy, Kimi & workspace",
             "- `/skill [use <name>|off <name>|clear|show <name>]` — pin/unpin or inspect skills across all agents (or use `--skill <name>` / `$<name>` per turn)",
             "- `/discuss [on|off|rounds <N>]` — toggle default multi-agent discussion mode",
@@ -2145,6 +2391,8 @@ export class UnifiedChatTui {
 
     try {
       if (discussionOpts.discuss && targets.length >= 2) {
+        this.activeDiscussionRunning = true;
+        this.queuedSteeringNotes = [];
         let roundCommittedCount = 0;
         let currentRoundMessages: Array<ChatMessage | undefined> = [];
 
@@ -2244,6 +2492,24 @@ export class UnifiedChatTui {
               request,
             });
           },
+          onUserInputRequest: async ({ target, participantLabel, roundLabel, question }) => {
+            return this.requestUserInput({
+              agent: target.agent,
+              participantLabel,
+              roundLabel,
+              question,
+            });
+          },
+          onUserClarification: ({ participantLabel, roundLabel, summary }) => {
+            const who = participantLabel ? ` → ${participantLabel}` : "";
+            this.addSystemMessage(`**User decision [${roundLabel}${who}]:** ${summary}`);
+          },
+          consumeSteeringNotes: () => {
+            if (this.queuedSteeringNotes.length === 0) return [];
+            const notes = [...this.queuedSteeringNotes];
+            this.queuedSteeringNotes = [];
+            return notes;
+          },
         });
 
         commitFinishedRound();
@@ -2270,6 +2536,7 @@ export class UnifiedChatTui {
           allowedDirs: string[],
           permMode: PermissionMode,
           isRetry = false,
+          extraPromptSuffix?: string,
         ) => {
           if (isRetry) {
             this.liveStreams[idx] = {
@@ -2288,7 +2555,7 @@ export class UnifiedChatTui {
           const adapter = getAdapter(target.agent);
           const agentConfig = this.config.agents[target.agent] ?? {};
 
-          const fullPrompt = prependSkillsToPrompt(
+          const basePrompt = prependSkillsToPrompt(
             buildPromptWithContext({
               userPrompt,
               history: historySnapshot,
@@ -2300,10 +2567,12 @@ export class UnifiedChatTui {
             }),
             activeSkills,
           );
+          const fullPrompt = extraPromptSuffix ? `${basePrompt}\n\n${extraPromptSuffix}` : basePrompt;
+          const rawPrompt = extraPromptSuffix ? `${userPrompt}\n\n${extraPromptSuffix}` : userPrompt;
 
           const res = await adapter.run({
             prompt: fullPrompt,
-            rawUserPrompt: userPrompt,
+            rawUserPrompt: rawPrompt,
             history: historySnapshot,
             sessionSummary: this.session.summary,
             summarizedUpTo: this.session.summarizedUpTo,
@@ -2387,6 +2656,34 @@ export class UnifiedChatTui {
           results[idx] = await runSingleTarget(results[idx].target, idx, retryDirs, retryPerm, true);
         }
 
+        // Check for clarifying option lists / confirmation questions and let user pick & immediately continue
+        for (let idx = 0; idx < results.length; idx++) {
+          if (controller.signal.aborted || results[idx].res.aborted) continue;
+          const question = detectUserQuestion(results[idx].res.text);
+          if (!question) continue;
+
+          const response = await this.requestUserInput({
+            agent: results[idx].target.agent,
+            participantLabel: formatTargetLabel(results[idx].target),
+            question,
+          });
+          if (controller.signal.aborted || response.skipped) continue;
+
+          const clarificationBlock = formatUserClarificationBlock(response, question);
+          this.addSystemMessage(
+            `**User decision → ${formatTargetLabel(results[idx].target)}:** ${summarizeUserDecision(response)}`,
+          );
+          const extraSuffix = `Your previous message paused to ask:\n${results[idx].res.text.trim()}\n\n${clarificationBlock}`;
+          results[idx] = await runSingleTarget(
+            results[idx].target,
+            idx,
+            sessionApprovedDirs,
+            sessionApprovedPerm,
+            true,
+            extraSuffix,
+          );
+        }
+
         for (const { target, res } of results) {
           const agentConfig = this.config.agents[target.agent] ?? {};
           this.session.messages.push({
@@ -2412,6 +2709,8 @@ export class UnifiedChatTui {
         this.spinnerTimer = null;
       }
       this.activeController = null;
+      this.activeDiscussionRunning = false;
+      this.queuedSteeringNotes = [];
       this.liveStreams = [];
       this.scheduleRender();
       this.maybeTriggerBackgroundMemoryScribe();
@@ -2749,6 +3048,90 @@ export class UnifiedChatTui {
     return lines;
   }
 
+  private buildUserInputBannerLines(cols: number): string[] {
+    if (!this.pendingUserInput) return [];
+    const { participantLabel, roundLabel, question, selectedIndex, noteInput, noteCursor } =
+      this.pendingUserInput;
+    const boxWidth = Math.max(40, cols - 2);
+    const innerWidth = boxWidth - 4;
+    const titlePlain = ` ❓ Decision Needed · ${participantLabel}${roundLabel ? ` [${roundLabel}]` : ""} `;
+    const fillLen = Math.max(2, boxWidth - 3 - titlePlain.length);
+    const topBorder =
+      " " +
+      style("╭─", FG.brightCyan, BOLD) +
+      style(truncateVisible(titlePlain, boxWidth - 5), FG.brightCyan, BOLD) +
+      style("─".repeat(fillLen) + "╮", FG.brightCyan, BOLD);
+    const bottomBorder = " " + style(`╰${"─".repeat(Math.max(2, boxWidth - 2))}╯`, FG.brightCyan, BOLD);
+
+    const frameLine = (content: string): string => {
+      const padded = padRightVisible(truncateVisible(content, innerWidth), innerWidth);
+      return ` ${style("│", FG.brightCyan, BOLD)} ${padded} ${style("│", FG.brightCyan, BOLD)}`;
+    };
+
+    const lines: string[] = [topBorder];
+
+    if (question.options.length > 0) {
+      for (let i = 0; i < question.options.length; i++) {
+        const opt = question.options[i];
+        const isSel = i === selectedIndex;
+        const recTag = opt.recommended ? " ★" : "";
+        const rawRow = `${isSel ? "▸" : " "} [${opt.index}] ${opt.label}${recTag} — ${opt.description}`;
+        if (isSel) {
+          lines.push(
+            frameLine(
+              `${BG.cyan}${FG.black}${BOLD}${padRightVisible(truncateVisible(" " + rawRow + " ", innerWidth), innerWidth)}${RESET}`,
+            ),
+          );
+        } else {
+          const recStyled = opt.recommended ? style(" ★", FG.brightYellow, BOLD) : "";
+          lines.push(
+            frameLine(
+              `  ${style(`[${opt.index}]`, FG.brightCyan, BOLD)} ${style(opt.label, FG.brightWhite, BOLD)}${recStyled} ${style("— " + opt.description, DIM)}`,
+            ),
+          );
+        }
+      }
+    }
+
+    if (question.questions.length > 0) {
+      for (const q of question.questions.slice(0, 2)) {
+        const wrapped = wrapPlainText(q, Math.max(16, innerWidth - 4)).slice(0, 2);
+        wrapped.forEach((wl, idx) => {
+          const prefix = idx === 0 ? style("Q: ", FG.brightYellow, BOLD) : "   ";
+          lines.push(frameLine(`${prefix}${style(wl, FG.white)}`));
+        });
+      }
+    }
+
+    const replyLabel = question.options.length > 0 ? "Note / confirm: " : "Reply: ";
+    const availNote = Math.max(12, innerWidth - replyLabel.length - 1);
+    let noteDisplay: string;
+    if (noteInput.length === 0) {
+      const placeholder =
+        question.options.length > 0
+          ? "(optional: type confirmation/note, or press Enter to send selection)"
+          : "(press Enter to confirm & proceed, or type your answer)";
+      noteDisplay = `${style("█", FG.brightCyan)}${style(placeholder, DIM)}`;
+    } else {
+      const winStart = noteCursor > availNote - 2 ? noteCursor - (availNote - 2) : 0;
+      const vis = noteInput.slice(winStart, winStart + availNote);
+      const relCur = Math.max(0, Math.min(vis.length, noteCursor - winStart));
+      noteDisplay =
+        style(vis.slice(0, relCur), FG.brightWhite) +
+        style("█", FG.brightCyan) +
+        style(vis.slice(relCur), FG.brightWhite);
+    }
+    lines.push(frameLine(`${style(replyLabel, FG.brightCyan, BOLD)}${noteDisplay}`));
+
+    const controls =
+      question.options.length > 0
+        ? `${BG.cyan}${FG.black}${BOLD} ↑/↓ or 1-${question.options.length} ${RESET}${style(" Choose", FG.brightCyan)}   ${BG.green}${FG.black}${BOLD} Enter ${RESET}${style(" Send & continue", FG.brightGreen)}   ${BG.darkGray}${FG.brightWhite}${BOLD} Esc ${RESET}${style(" Skip", DIM)}`
+        : `${BG.green}${FG.black}${BOLD} Enter ${RESET}${style(" Send & continue", FG.brightGreen)}   ${BG.darkGray}${FG.brightWhite}${BOLD} Esc ${RESET}${style(" Skip", DIM)}`;
+    lines.push(frameLine(controls));
+    lines.push(bottomBorder);
+    return lines;
+  }
+
   private styleInputLine(raw: string): string {
     // Highlight /commands, --agent[:model] / --agent --<model>, and --discuss / --agent discussion anywhere in the line
     if (raw.startsWith("/")) {
@@ -2785,8 +3168,12 @@ export class UnifiedChatTui {
 
     const headerLines = this.buildHeaderLines(cols); // 3 rows
     this.lastHeaderHeight = headerLines.length;
-    const approvalLines = this.pendingApproval ? this.buildApprovalBannerLines(cols) : [];
-    const footerHeight = 3 + approvalLines.length; // optional approval banner + divider + input + hint
+    const modalLines = this.pendingApproval
+      ? this.buildApprovalBannerLines(cols)
+      : this.pendingUserInput
+        ? this.buildUserInputBannerLines(cols)
+        : [];
+    const footerHeight = 3 + modalLines.length; // optional modal banner + divider + input + hint
     const viewportHeight = Math.max(4, rows - headerLines.length - footerHeight);
     this.lastViewportHeight = viewportHeight;
 
@@ -2830,13 +3217,22 @@ export class UnifiedChatTui {
     // Footer divider with status indicator on the right
     const statusRight = this.pendingApproval
       ? style(" ⚠ Approval Required — press Y / A / N ", FG.brightYellow, BOLD)
-      : this.modelPicker
-        ? style(` Selecting model for --${this.modelPicker.agent} `, agentFg(this.modelPicker.agent))
-        : this.activeController
-          ? style(" Streaming… (Ctrl+C / Esc to cancel) ", FG.brightYellow)
-          : this.scrollOffset > 0
-            ? style(` ↑ Scrolled +${this.scrollOffset}L (PgDn to jump down) `, FG.brightCyan)
-            : style(` Ready · --${this.activeAgent} `, agentFg(this.activeAgent));
+      : this.pendingUserInput
+        ? style(" ❓ Choose Option / Reply — Enter to continue, Esc to skip ", FG.brightCyan, BOLD)
+        : this.modelPicker
+          ? style(` Selecting model for --${this.modelPicker.agent} `, agentFg(this.modelPicker.agent))
+          : this.activeController
+            ? this.activeDiscussionRunning
+              ? this.queuedSteeringNotes.length > 0
+                ? style(
+                    ` Discussing… (${this.queuedSteeringNotes.length} note queued for next round) `,
+                    FG.brightCyan,
+                  )
+                : style(" Discussing… (type note + Enter to steer next round, Esc to cancel) ", FG.brightYellow)
+              : style(" Streaming… (Ctrl+C / Esc to cancel) ", FG.brightYellow)
+            : this.scrollOffset > 0
+              ? style(` ↑ Scrolled +${this.scrollOffset}L (PgDn to jump down) `, FG.brightCyan)
+              : style(` Ready · --${this.activeAgent} `, agentFg(this.activeAgent));
     const statusLen = stripAnsi(statusRight).length;
     const leftRule = Math.max(2, cols - statusLen);
     const footerDivider = style("─".repeat(leftRule), DIM, FG.gray) + statusRight;
@@ -2872,6 +3268,11 @@ export class UnifiedChatTui {
         " Y/Enter: approve once & retry  •  A: allow for session  •  F: allow + full perm  •  N/Esc: decline  •  Wheel/PgUp: scroll",
         FG.brightYellow,
       );
+    } else if (this.pendingUserInput) {
+      hintText = style(
+        " ↑/↓ or 1-N: pick option  •  Type: add confirmation/note  •  Enter: send & continue  •  Esc: skip  •  Wheel/PgUp: scroll",
+        FG.brightCyan,
+      );
     } else if (this.modelPicker) {
       hintText = style(
         " ↑/↓: move  •  Tab/←/→: agent  •  Enter: apply  •  S: save default  •  Esc: close",
@@ -2892,7 +3293,7 @@ export class UnifiedChatTui {
     const frameRows = [
       ...headerLines,
       ...visibleLines.map((l) => padRightVisible(l, cols)),
-      ...approvalLines.map((l) => padRightVisible(l, cols)),
+      ...modalLines.map((l) => padRightVisible(l, cols)),
       footerDivider,
       inputRow,
       hintRow,
@@ -2904,10 +3305,10 @@ export class UnifiedChatTui {
       out += `\x1b[${r + 1};1H\x1b[2K${frameRows[r]}`;
     }
 
-    // Position real terminal cursor inside the input row (hide while model picker or approval modal is open)
-    const inputRowIndex = headerLines.length + viewportHeight + approvalLines.length + 2; // 1-based row
+    // Position real terminal cursor inside the input row (hide while model picker or modal banner is open)
+    const inputRowIndex = headerLines.length + viewportHeight + modalLines.length + 2; // 1-based row
     this.lastInputRowIndex = inputRowIndex;
-    if (!this.modelPicker && !this.pendingApproval) {
+    if (!this.modelPicker && !this.pendingApproval && !this.pendingUserInput) {
       const cursorCol = Math.min(cols, prefixPlain.length + (this.cursor - windowStart) + 1);
       out += `\x1b[${inputRowIndex};${cursorCol}H\x1b[?25h`;
     }

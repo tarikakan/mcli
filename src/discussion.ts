@@ -14,6 +14,12 @@ import type {
   PermissionMode,
   StreamEvent,
 } from "./types.ts";
+import {
+  detectUserQuestion,
+  formatUserClarificationBlock,
+  summarizeUserDecision,
+} from "./user-input.ts";
+import type { DetectedUserQuestion, UserInputResponse } from "./user-input.ts";
 
 export type PermissionApprovalDecision = "once" | "session" | "full" | "decline";
 
@@ -73,6 +79,20 @@ export interface RunDiscussionOptions {
     roundLabel: string;
     request: DetectedPermissionRequest;
   }) => Promise<PermissionApprovalDecision>;
+  onUserInputRequest?: (info: {
+    index: number;
+    target: AgentTarget;
+    participantLabel: string;
+    roundLabel: string;
+    question: DetectedUserQuestion;
+  }) => Promise<UserInputResponse>;
+  onUserClarification?: (info: {
+    participantLabel?: string;
+    roundLabel: string;
+    summary: string;
+  }) => void;
+  /** Optional hook drained between rounds to inject live steering notes typed by the user without interrupting the discussion. */
+  consumeSteeringNotes?: () => string[];
 }
 
 export interface DiscussionRunResult {
@@ -111,14 +131,20 @@ function buildDiscussionPrompt(opts: {
   round: number;
   totalRounds: number;
   priorEntries: DiscussionParticipantOutput[];
+  userClarifications?: string[];
 }): string {
   const transcript = buildTranscriptBlock(opts.priorEntries);
+  const clarificationSection =
+    opts.userClarifications && opts.userClarifications.length > 0
+      ? ["", "User decisions & mid-discussion guidance (authoritative):", ...opts.userClarifications]
+      : [];
   return [
     opts.basePromptWithHistory,
     "",
     `<agent_discussion round="${opts.round}" total_rounds="${opts.totalRounds}">`,
     `You are participating as ${opts.selfLabel} in a multi-agent discussion with: ${opts.peerLabels.join(", ")}.`,
     `Original task: ${opts.userPrompt}`,
+    ...clarificationSection,
     "",
     `Previous round responses from the participating agents:`,
     "",
@@ -128,7 +154,7 @@ function buildDiscussionPrompt(opts: {
     `Instructions for Round ${opts.round}/${opts.totalRounds} (Agent Discussion):`,
     `1. Carefully evaluate the other agents' findings above.`,
     `2. Explicitly note what you agree with, challenge any mistakes, gaps, or unsupported claims, and update your own position where a peer made a stronger point.`,
-    `3. Provide your refined, sharper analysis for the user's task.`,
+    `3. Follow all user decisions/guidance above if present, and provide your refined, sharper analysis for the user's task.`,
   ].join("\n");
 }
 
@@ -137,14 +163,20 @@ function buildSynthesisPrompt(opts: {
   userPrompt: string;
   participantLabels: string[];
   allEntries: DiscussionParticipantOutput[];
+  userClarifications?: string[];
 }): string {
   const transcript = buildTranscriptBlock(opts.allEntries, 24000);
+  const clarificationSection =
+    opts.userClarifications && opts.userClarifications.length > 0
+      ? ["", "User decisions & mid-discussion guidance (authoritative):", ...opts.userClarifications]
+      : [];
   return [
     opts.basePromptWithHistory,
     "",
     `<agent_discussion_transcript>`,
     `Participants: ${opts.participantLabels.join(", ")}`,
     `Original task: ${opts.userPrompt}`,
+    ...clarificationSection,
     "",
     transcript,
     `</agent_discussion_transcript>`,
@@ -174,6 +206,17 @@ export async function runAgentDiscussion(
     new Set([...(opts.config.allowedDirs ?? []), ...(opts.allowedDirs ?? [])]),
   );
   let sessionPerm: PermissionMode = opts.config.permissionMode;
+  const userClarifications: string[] = [];
+
+  const drainSteeringNotes = (roundLabel: string): void => {
+    const notes = opts.consumeSteeringNotes?.() ?? [];
+    for (const rawNote of notes) {
+      const cleaned = rawNote.trim();
+      if (!cleaned) continue;
+      userClarifications.push(`<user_guidance>\n${cleaned}\n</user_guidance>`);
+      opts.onUserClarification?.({ roundLabel, summary: cleaned });
+    }
+  };
 
   const mergeDirs = (base: string[], extra: string[]): string[] =>
     Array.from(new Set([...base, ...extra]));
@@ -240,6 +283,9 @@ export async function runAgentDiscussion(
     const priorSnapshot = [...allEntries];
     const roundInitialAllowedDirs = [...sessionAllowedDirs];
     const roundInitialPerm = sessionPerm;
+    if (round > 1) {
+      drainSteeringNotes(roundLabel);
+    }
 
     const buildPromptsForTarget = (target: AgentTarget, idx: number) => {
       const baseWithCtx = buildPromptWithContext({
@@ -266,6 +312,7 @@ export async function runAgentDiscussion(
               round,
               totalRounds,
               priorEntries: priorSnapshot,
+              userClarifications,
             });
 
       const rawForApi =
@@ -279,6 +326,7 @@ export async function runAgentDiscussion(
               round,
               totalRounds,
               priorEntries: priorSnapshot,
+              userClarifications,
             }).trim();
 
       return { selfLabel, prompt, rawForApi };
@@ -379,6 +427,51 @@ export async function runAgentDiscussion(
       }
     }
 
+    // Mid-discussion user option / confirmation prompt:
+    // If a participant (e.g. Codex) paused to ask the user to choose an option or confirm an assumption,
+    // let the user pick right here WITHOUT interrupting the discussion, retry that participant immediately,
+    // and propagate the decision to all subsequent rounds & synthesis.
+    if (opts.onUserInputRequest && !opts.signal.aborted) {
+      for (let idx = 0; idx < roundRuns.length; idx++) {
+        if (opts.signal.aborted) break;
+        const runItem = roundRuns[idx];
+        if (runItem.entry.result.aborted) continue;
+
+        const question = detectUserQuestion(runItem.entry.result.text);
+        if (!question) continue;
+
+        const response = await opts.onUserInputRequest({
+          index: idx,
+          target: runItem.entry.target,
+          participantLabel: runItem.entry.label,
+          roundLabel: runItem.entry.roundLabel,
+          question,
+        });
+
+        if (opts.signal.aborted || response.skipped) continue;
+
+        const clarificationBlock = formatUserClarificationBlock(response, question);
+        userClarifications.push(clarificationBlock);
+        opts.onUserClarification?.({
+          participantLabel: runItem.entry.label,
+          roundLabel: runItem.entry.roundLabel,
+          summary: summarizeUserDecision(response),
+        });
+
+        const retryPrompt = `${runItem.prompt}\n\nYour previous message paused to ask:\n${runItem.entry.result.text.trim()}\n\n${clarificationBlock}`;
+        const retryRaw = `${runItem.rawForApi}\n\n${clarificationBlock}`;
+        const retryRes = await runParticipant(
+          runItem.entry.target,
+          idx,
+          runItem.entry.roundLabel,
+          retryPrompt,
+          retryRaw,
+          { isRetry: true },
+        );
+        runItem.entry = { ...runItem.entry, result: retryRes };
+      }
+    }
+
     for (const { entry } of roundRuns) {
       if (entry.result.error) hadError = true;
       allEntries.push(entry);
@@ -410,6 +503,7 @@ export async function runAgentDiscussion(
   ) {
     const synthTarget = opts.targets[0];
     const roundLabel = "Final Synthesis";
+    drainSteeringNotes(roundLabel);
     opts.onRoundStart?.({
       round: totalRounds + 1,
       totalRounds,
@@ -433,12 +527,14 @@ export async function runAgentDiscussion(
       userPrompt: opts.userPrompt,
       participantLabels,
       allEntries,
+      userClarifications,
     });
     const synthRaw = buildSynthesisPrompt({
       basePromptWithHistory: "",
       userPrompt: opts.userPrompt,
       participantLabels,
       allEntries,
+      userClarifications,
     }).trim();
 
     let synthRes = await runParticipant(synthTarget, 0, roundLabel, synthPrompt, synthRaw);

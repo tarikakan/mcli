@@ -20,6 +20,12 @@ import {
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
 import {
+  detectUserQuestion,
+  formatUserClarificationBlock,
+  summarizeUserDecision,
+} from "../user-input.ts";
+import type { DetectedUserQuestion, UserInputResponse } from "../user-input.ts";
+import {
   buildPromptWithContext,
   buildSharedContextBlock,
   createMessageId,
@@ -196,6 +202,11 @@ export interface OneShotOptions {
     roundLabel?: string;
     request: DetectedPermissionRequest;
   }) => Promise<PermissionApprovalDecision>;
+  onUserInputRequest?: (info: {
+    participantLabel: string;
+    roundLabel?: string;
+    question: DetectedUserQuestion;
+  }) => Promise<UserInputResponse>;
 }
 
 function normalizeTargets(opts: {
@@ -326,6 +337,16 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
           ? async ({ participantLabel, roundLabel, request }) =>
               opts.onPermissionRequest!({ participantLabel, roundLabel, request })
           : undefined,
+        onUserInputRequest: opts.onUserInputRequest
+          ? async ({ participantLabel, roundLabel, question }) =>
+              opts.onUserInputRequest!({ participantLabel, roundLabel, question })
+          : undefined,
+        onUserClarification: ({ participantLabel, roundLabel, summary }) => {
+          const who = participantLabel ? ` → ${participantLabel}` : "";
+          process.stderr.write(
+            style(`  ✦ User decision [${roundLabel}${who}]: ${summary}\n`, FG.brightCyan),
+          );
+        },
         onRoundStart: ({ roundLabel }) => {
           process.stderr.write(`\n${style(`━━ ${roundLabel} ━━`, BOLD, FG.brightCyan)}\n`);
         },
@@ -426,6 +447,7 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
           allowedDirs: string[],
           permMode: PermissionMode,
           isRetry = false,
+          extraSuffix?: string,
         ) => {
           if (isRetry) {
             process.stderr.write(
@@ -434,8 +456,8 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
           }
           streamedAnyText = false;
           return adapter.run({
-            prompt: fullPrompt,
-            rawUserPrompt: opts.prompt,
+            prompt: extraSuffix ? `${fullPrompt}\n\n${extraSuffix}` : fullPrompt,
+            rawUserPrompt: extraSuffix ? `${opts.prompt}\n\n${extraSuffix}` : opts.prompt,
             history: historySnapshot,
             sessionSummary: opts.session.summary,
             summarizedUpTo: opts.session.summarizedUpTo,
@@ -514,6 +536,35 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
                     FG.yellow,
                   ),
                 );
+              }
+            }
+          }
+        }
+
+        if (!controller.signal.aborted && !result.aborted && opts.onUserInputRequest) {
+          const question = detectUserQuestion(result.text);
+          if (question) {
+            const response = await opts.onUserInputRequest({
+              participantLabel: formatTargetLabel(target),
+              question,
+            });
+            if (!controller.signal.aborted && !response.skipped) {
+              process.stderr.write(
+                style(
+                  `  ✦ User decision → ${formatTargetLabel(target)}: ${summarizeUserDecision(response)}\n`,
+                  FG.brightCyan,
+                ),
+              );
+              const clarification = formatUserClarificationBlock(response, question);
+              const extraSuffix = `Your previous message paused to ask:\n${result.text.trim()}\n\n${clarification}`;
+              result = await runAdapterOnce(
+                effectiveAllowedDirs,
+                effectiveConfig.permissionMode,
+                true,
+                extraSuffix,
+              );
+              if (streamedAnyText && !result.text.endsWith("\n")) {
+                process.stdout.write("\n");
               }
             }
           }
@@ -1087,6 +1138,68 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
       return "decline";
     };
 
+    const askUserInput = async (info: {
+      participantLabel: string;
+      roundLabel?: string;
+      question: DetectedUserQuestion;
+    }): Promise<UserInputResponse> => {
+      if (closed || !process.stdin.isTTY) return { skipped: true };
+      const { question } = info;
+      console.log(
+        `\n${style("❓ Decision Needed", BOLD, FG.brightCyan)} — ${info.participantLabel}${info.roundLabel ? ` [${info.roundLabel}]` : ""}`,
+      );
+      if (question.options.length > 0) {
+        for (const opt of question.options) {
+          const rec = opt.recommended ? style(" ★ recommended", FG.brightYellow) : "";
+          console.log(
+            `  ${style(`[${opt.index}]`, BOLD, FG.brightCyan)} ${style(opt.label, BOLD)}${rec} — ${opt.description}`,
+          );
+        }
+      }
+      for (const q of question.questions.slice(0, 2)) {
+        console.log(`  ${style("Q:", BOLD, FG.brightYellow)} ${q}`);
+      }
+      const defaultIdx = (question.recommendedIndex ?? 0) + 1;
+      const promptMsg =
+        question.options.length > 0
+          ? style(
+              `  Pick [1-${question.options.length}] (Enter=${defaultIdx}, or "2 yes, confirmed", or "s" to skip): `,
+              FG.brightCyan,
+            )
+          : style(`  Reply (Enter=confirm & proceed, or type answer, or "s" to skip): `, FG.brightCyan);
+
+      const raw = await new Promise<string>((resolve) => {
+        rl.question(promptMsg, (ans) => resolve(ans.trim()));
+      });
+      if (raw.toLowerCase() === "s" || raw.toLowerCase() === "skip") {
+        return { skipped: true };
+      }
+      if (question.options.length > 0) {
+        if (!raw) {
+          return { selectedOption: question.options[question.recommendedIndex ?? 0] };
+        }
+        const leadNum = raw.match(/^(\d+)(?:\s+(.*))?$/);
+        if (leadNum) {
+          const idx = Number.parseInt(leadNum[1], 10) - 1;
+          if (idx >= 0 && idx < question.options.length) {
+            return { selectedOption: question.options[idx], note: leadNum[2]?.trim() || undefined };
+          }
+        }
+        const byLabel = question.options.find(
+          (o) => raw.toLowerCase() === o.label.toLowerCase() || raw.toLowerCase().startsWith(o.label.toLowerCase() + " "),
+        );
+        if (byLabel) {
+          const rest = raw.slice(byLabel.label.length).trim();
+          return { selectedOption: byLabel, note: rest || undefined };
+        }
+        return {
+          selectedOption: question.options[question.recommendedIndex ?? 0],
+          note: raw,
+        };
+      }
+      return { note: raw || undefined };
+    };
+
     await runOneShot({
       agents: targets.map((t) => t.agent),
       targets,
@@ -1102,6 +1215,7 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
       synthesize: !parsed.noSynthesis,
       saveToSession: true,
       onPermissionRequest: askApproval,
+      onUserInputRequest: askUserInput,
     });
   }
 
