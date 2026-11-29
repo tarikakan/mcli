@@ -101,6 +101,8 @@ export interface McliConfig {
   maxContextChars: number;
   agentDiscussion: boolean;
   discussionRounds: number;
+  /** Pause other agents and auto-wait/retry when any agent hits a usage or rate limit (default true) */
+  waitOnRateLimit?: boolean;
   /** Unified headless permission posture across Claude, Codex, Agy & Kimi */
   permissionMode: PermissionMode;
   /** Extra external directories always passed via --add-dir to Claude, Codex & Agy */

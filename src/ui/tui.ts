@@ -24,6 +24,8 @@ import {
   resolveExistingDir,
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
+import { detectRateLimit, formatWaitDuration } from "../rate-limit.ts";
+import type { DetectedRateLimit, RateLimitWaitAction } from "../rate-limit.ts";
 import {
   detectUserQuestion,
   formatUserClarificationBlock,
@@ -224,6 +226,17 @@ interface PendingUserInputState {
   resolve: (response: UserInputResponse) => void;
 }
 
+interface PendingRateLimitWaitState {
+  agent: AgentId;
+  participantLabel: string;
+  roundLabel?: string;
+  rateLimit: DetectedRateLimit;
+  attempt: number;
+  resumeAtMs: number;
+  timer: NodeJS.Timeout;
+  resolve: (action: RateLimitWaitAction) => void;
+}
+
 export class UnifiedChatTui {
   private config: McliConfig;
   private session: SessionData;
@@ -281,6 +294,7 @@ export class UnifiedChatTui {
   private modelPicker: ModelPickerState | null = null;
   private pendingApproval: PendingApprovalState | null = null;
   private pendingUserInput: PendingUserInputState | null = null;
+  private pendingRateLimitWait: PendingRateLimitWaitState | null = null;
   private activeDiscussionRunning = false;
   private queuedSteeringNotes: string[] = [];
   private renderScheduled = false;
@@ -586,6 +600,12 @@ export class UnifiedChatTui {
       const resolvePending = this.pendingUserInput.resolve;
       this.pendingUserInput = null;
       resolvePending({ skipped: true });
+    }
+    if (this.pendingRateLimitWait) {
+      const waitState = this.pendingRateLimitWait;
+      this.pendingRateLimitWait = null;
+      clearInterval(waitState.timer);
+      waitState.resolve("abort");
     }
     if (this.activeController) {
       this.activeController.abort();
@@ -1192,7 +1212,119 @@ export class UnifiedChatTui {
     }
   }
 
+  private waitForRateLimit(info: {
+    agent: AgentId;
+    participantLabel: string;
+    roundLabel?: string;
+    rateLimit: DetectedRateLimit;
+    attempt: number;
+    signal: AbortSignal;
+  }): Promise<RateLimitWaitAction> {
+    if (info.signal.aborted) return Promise.resolve("abort");
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (action: RateLimitWaitAction): void => {
+        if (settled) return;
+        settled = true;
+        if (this.pendingRateLimitWait) {
+          clearInterval(this.pendingRateLimitWait.timer);
+          this.pendingRateLimitWait = null;
+        }
+        info.signal.removeEventListener("abort", onAbort);
+        if (action === "retry") {
+          this.setNotice(`Retrying ${info.participantLabel} (attempt #${info.attempt})…`, 3200);
+        } else if (action === "skip") {
+          this.setNotice(`Continuing without waiting for ${info.participantLabel}.`, 3500);
+        }
+        this.scheduleRender();
+        resolve(action);
+      };
+
+      const onAbort = (): void => finish("abort");
+      info.signal.addEventListener("abort", onAbort, { once: true });
+
+      const resumeAtMs = Date.now() + info.rateLimit.retryAfterMs;
+      const timer = setInterval(() => {
+        if (!this.pendingRateLimitWait) return;
+        if (Date.now() >= this.pendingRateLimitWait.resumeAtMs) {
+          finish("retry");
+        } else {
+          this.scheduleRender();
+        }
+      }, 1000);
+
+      this.pendingRateLimitWait = {
+        agent: info.agent,
+        participantLabel: info.participantLabel,
+        roundLabel: info.roundLabel,
+        rateLimit: info.rateLimit,
+        attempt: info.attempt,
+        resumeAtMs,
+        timer,
+        resolve: finish,
+      };
+      this.scrollOffset = 0;
+      if (process.stdout.isTTY) {
+        process.stdout.write("\x07");
+      }
+      this.scheduleRender();
+    });
+  }
+
+  private handleRateLimitWaitChunk(chunk: string): void {
+    const state = this.pendingRateLimitWait;
+    if (!state) return;
+
+    // Allow scrolling the chat viewport above while waiting
+    if (parseMouseSequence(chunk)) {
+      let i = 0;
+      while (i < chunk.length) {
+        const mouse = parseMouseSequence(chunk.slice(i));
+        if (!mouse) break;
+        if (mouse.wheel === "up") this.scrollChat(3);
+        else if (mouse.wheel === "down") this.scrollChat(-3);
+        i += mouse.length;
+      }
+      return;
+    }
+
+    if (chunk === "\x1b[5~") {
+      this.scrollChat(Math.max(4, Math.floor(this.lastViewportHeight * 0.75)));
+      return;
+    }
+    if (chunk === "\x1b[6~") {
+      this.scrollChat(-Math.max(4, Math.floor(this.lastViewportHeight * 0.75)));
+      return;
+    }
+
+    if (chunk === "r" || chunk === "R" || chunk === "\r" || chunk === "\n") {
+      state.resolve("retry");
+      return;
+    }
+    if (chunk === "+" || chunk === "=") {
+      state.resumeAtMs += 5 * 60_000;
+      this.setNotice(`Extended wait for ${state.participantLabel} by +5m.`, 2500);
+      this.scheduleRender();
+      return;
+    }
+    if (chunk === "c" || chunk === "C" || chunk === "s" || chunk === "S") {
+      state.resolve("skip");
+      return;
+    }
+    if (chunk === "\x1b" || chunk === "\x03") {
+      state.resolve("abort");
+      if (this.activeController) {
+        this.activeController.abort();
+      }
+      return;
+    }
+  }
+
   private handleInputChunk(chunk: string): void {
+    if (this.pendingRateLimitWait) {
+      this.handleRateLimitWaitChunk(chunk);
+      return;
+    }
     if (this.pendingApproval) {
       this.handleApprovalChunk(chunk);
       return;
@@ -1729,6 +1861,7 @@ export class UnifiedChatTui {
             "- `/perm [read-only|edit|full]` — control headless tool permissions across all CLIs (`edit` allows file writes; `full`/`--yolo` also allows shell commands like `cp`, `pdflatex`, `npm test`)",
             "- `/allow [list|<dir>|remove <dir>|clear]` — grant read/write access to external directories outside cwd (passed as `--add-dir` to Claude, Codex & Agy); agents requesting external paths mid-discussion also trigger a live `[Y]/[A]/[N]` approval prompt",
             "- **Live Option Picker & Mid-Discussion Steering:** When an agent offers choices (`basic`/`standard`/...) or asks to confirm before proceeding, `mcli` pauses between rounds with an interactive option picker (`↑`/`↓` or `1`–`9` + optional note + `Enter`) and resumes immediately without cancelling. You can also type a note + `Enter` while a discussion is streaming to queue guidance for the next round!",
+            "- **Rate-Limit Wait Barrier:** If any agent hits a usage/rate limit during a discussion, all other agents automatically pause and wait for the limit to reset (`[R]` retry now, `[+]` +5m wait, `[C]` continue without waiting, `[Esc]` cancel). Toggle via `/discuss wait on|off`.",
             "- `/skills` or `--skills` — list all skills from Claude, Codex, Agy, Kimi & workspace",
             "- `/skill [use <name>|off <name>|clear|show <name>]` — pin/unpin or inspect skills across all agents (or use `--skill <name>` / `$<name>` per turn)",
             "- `/discuss [on|off|rounds <N>]` — toggle default multi-agent discussion mode",
@@ -2118,6 +2251,21 @@ export class UnifiedChatTui {
       case "discuss":
       case "discussion": {
         const parts = args.split(/\s+/).filter(Boolean);
+        if (parts[0] === "wait") {
+          const next =
+            parts[1] === "on"
+              ? true
+              : parts[1] === "off"
+                ? false
+                : !(this.config.waitOnRateLimit !== false);
+          this.config.waitOnRateLimit = next;
+          saveConfig(this.config);
+          this.setNotice(
+            `Rate-limit wait barrier: ${next ? "ON (other agents pause & auto-retry when any agent hits a limit)" : "OFF"} (saved).`,
+            4000,
+          );
+          return;
+        }
         if (parts[0] === "on") {
           this.agentDiscussion = true;
         } else if (parts[0] === "off") {
@@ -2492,6 +2640,16 @@ export class UnifiedChatTui {
               request,
             });
           },
+          onRateLimitWait: async ({ target, participantLabel, roundLabel, rateLimit, attempt }) => {
+            return this.waitForRateLimit({
+              agent: target.agent,
+              participantLabel,
+              roundLabel,
+              rateLimit,
+              attempt,
+              signal: controller.signal,
+            });
+          },
           onUserInputRequest: async ({ target, participantLabel, roundLabel, question }) => {
             return this.requestUserInput({
               agent: target.agent,
@@ -2611,6 +2769,39 @@ export class UnifiedChatTui {
         const results = await Promise.all(
           targets.map((target, idx) => runSingleTarget(target, idx, turnAllowedDirs, activePerm)),
         );
+
+        // Rate-limit wait & retry for any blocked agent in single/parallel mode
+        if (this.config.waitOnRateLimit !== false && !controller.signal.aborted) {
+          for (let idx = 0; idx < results.length; idx++) {
+            let attempt = 0;
+            while (!controller.signal.aborted && !results[idx].res.aborted) {
+              const rateLimit = detectRateLimit({
+                text: results[idx].res.text,
+                error: results[idx].res.error,
+                attempt: attempt + 1,
+              });
+              if (!rateLimit) break;
+
+              attempt++;
+              const action = await this.waitForRateLimit({
+                agent: results[idx].target.agent,
+                participantLabel: formatTargetLabel(results[idx].target),
+                rateLimit,
+                attempt,
+                signal: controller.signal,
+              });
+              if (controller.signal.aborted || action === "abort" || action === "skip") break;
+
+              results[idx] = await runSingleTarget(
+                results[idx].target,
+                idx,
+                turnAllowedDirs,
+                activePerm,
+                true,
+              );
+            }
+          }
+        }
 
         // Check for blocked external dir / shell permission requests and offer interactive approval + retry
         const sessionApprovedDirs = [...turnAllowedDirs];
@@ -3132,6 +3323,53 @@ export class UnifiedChatTui {
     return lines;
   }
 
+  private buildRateLimitBannerLines(cols: number): string[] {
+    const state = this.pendingRateLimitWait;
+    if (!state) return [];
+    const { participantLabel, roundLabel, rateLimit, attempt, resumeAtMs } = state;
+    const remainingMs = Math.max(0, resumeAtMs - Date.now());
+    const remainingStr = formatWaitDuration(remainingMs);
+    const estTime = new Date(resumeAtMs).toTimeString().slice(0, 8);
+    const boxWidth = Math.max(40, cols - 2);
+    const innerWidth = boxWidth - 4;
+    const titlePlain = ` ⏳ Rate Limit · Waiting for ${participantLabel}${roundLabel ? ` [${roundLabel}]` : ""} `;
+    const fillLen = Math.max(2, boxWidth - 3 - titlePlain.length);
+    const topBorder =
+      " " +
+      style("╭─", FG.brightMagenta, BOLD) +
+      style(truncateVisible(titlePlain, boxWidth - 5), FG.brightMagenta, BOLD) +
+      style("─".repeat(fillLen) + "╮", FG.brightMagenta, BOLD);
+    const bottomBorder = " " + style(`╰${"─".repeat(Math.max(2, boxWidth - 2))}╯`, FG.brightMagenta, BOLD);
+
+    const frameLine = (content: string): string => {
+      const padded = padRightVisible(truncateVisible(content, innerWidth), innerWidth);
+      return ` ${style("│", FG.brightMagenta, BOLD)} ${padded} ${style("│", FG.brightMagenta, BOLD)}`;
+    };
+
+    const lines: string[] = [topBorder];
+    lines.push(
+      frameLine(`${style("Limit:", BOLD, FG.brightWhite)} ${style(rateLimit.excerpt, FG.white)}`),
+    );
+    const waitScope = this.activeDiscussionRunning
+      ? "Other agents paused — auto-retrying in "
+      : "Auto-retrying in ";
+    const timingSource = rateLimit.hasExplicitResetTime ? "reset detected" : "backoff";
+    lines.push(
+      frameLine(
+        `${style("Status:", BOLD, FG.brightMagenta)} ${style(waitScope, FG.white)}${style(remainingStr, BOLD, FG.brightYellow)} ${style(`(attempt #${attempt} · est. ${estTime} · ${timingSource})`, DIM)}`,
+      ),
+    );
+    const actions = [
+      `${BG.green}${FG.black}${BOLD} R ${RESET}${style(" Retry now", FG.brightGreen)}`,
+      `${BG.cyan}${FG.black}${BOLD} + ${RESET}${style(" +5m wait", FG.brightCyan)}`,
+      `${BG.yellow}${FG.black}${BOLD} C ${RESET}${style(` Continue without ${participantLabel}`, FG.yellow)}`,
+      `${BG.darkGray}${FG.brightWhite}${BOLD} Esc ${RESET}${style(" Cancel", DIM)}`,
+    ].join("   ");
+    lines.push(frameLine(actions));
+    lines.push(bottomBorder);
+    return lines;
+  }
+
   private styleInputLine(raw: string): string {
     // Highlight /commands, --agent[:model] / --agent --<model>, and --discuss / --agent discussion anywhere in the line
     if (raw.startsWith("/")) {
@@ -3168,11 +3406,13 @@ export class UnifiedChatTui {
 
     const headerLines = this.buildHeaderLines(cols); // 3 rows
     this.lastHeaderHeight = headerLines.length;
-    const modalLines = this.pendingApproval
-      ? this.buildApprovalBannerLines(cols)
-      : this.pendingUserInput
-        ? this.buildUserInputBannerLines(cols)
-        : [];
+    const modalLines = this.pendingRateLimitWait
+      ? this.buildRateLimitBannerLines(cols)
+      : this.pendingApproval
+        ? this.buildApprovalBannerLines(cols)
+        : this.pendingUserInput
+          ? this.buildUserInputBannerLines(cols)
+          : [];
     const footerHeight = 3 + modalLines.length; // optional modal banner + divider + input + hint
     const viewportHeight = Math.max(4, rows - headerLines.length - footerHeight);
     this.lastViewportHeight = viewportHeight;
@@ -3215,8 +3455,14 @@ export class UnifiedChatTui {
     }
 
     // Footer divider with status indicator on the right
-    const statusRight = this.pendingApproval
-      ? style(" ⚠ Approval Required — press Y / A / N ", FG.brightYellow, BOLD)
+    const statusRight = this.pendingRateLimitWait
+      ? style(
+          ` ⏳ Rate Limit — Waiting ${formatWaitDuration(Math.max(0, this.pendingRateLimitWait.resumeAtMs - Date.now()))} (R: retry, C: skip, Esc: cancel) `,
+          FG.brightMagenta,
+          BOLD,
+        )
+      : this.pendingApproval
+        ? style(" ⚠ Approval Required — press Y / A / N ", FG.brightYellow, BOLD)
       : this.pendingUserInput
         ? style(" ❓ Choose Option / Reply — Enter to continue, Esc to skip ", FG.brightCyan, BOLD)
         : this.modelPicker
@@ -3263,7 +3509,12 @@ export class UnifiedChatTui {
     // Hint / notice bar
     const now = Date.now();
     let hintText: string;
-    if (this.pendingApproval) {
+    if (this.pendingRateLimitWait) {
+      hintText = style(
+        " R/Enter: retry now  •  +: extend wait +5m  •  C: continue without waiting  •  Esc/Ctrl+C: cancel  •  Wheel/PgUp: scroll",
+        FG.brightMagenta,
+      );
+    } else if (this.pendingApproval) {
       hintText = style(
         " Y/Enter: approve once & retry  •  A: allow for session  •  F: allow + full perm  •  N/Esc: decline  •  Wheel/PgUp: scroll",
         FG.brightYellow,
@@ -3308,7 +3559,7 @@ export class UnifiedChatTui {
     // Position real terminal cursor inside the input row (hide while model picker or modal banner is open)
     const inputRowIndex = headerLines.length + viewportHeight + modalLines.length + 2; // 1-based row
     this.lastInputRowIndex = inputRowIndex;
-    if (!this.modelPicker && !this.pendingApproval && !this.pendingUserInput) {
+    if (!this.modelPicker && !this.pendingApproval && !this.pendingUserInput && !this.pendingRateLimitWait) {
       const cursorCol = Math.min(cols, prefixPlain.length + (this.cursor - windowStart) + 1);
       out += `\x1b[${inputRowIndex};${cursorCol}H\x1b[?25h`;
     }

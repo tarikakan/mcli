@@ -1,6 +1,8 @@
 import { getAdapter } from "./adapters/index.ts";
 import { detectPermissionRequest } from "./permissions.ts";
 import type { DetectedPermissionRequest } from "./permissions.ts";
+import { detectRateLimit, waitWithAbort } from "./rate-limit.ts";
+import type { DetectedRateLimit, RateLimitWaitAction } from "./rate-limit.ts";
 import { buildPromptWithContext, createMessageId } from "./session.ts";
 import { buildSkillsPromptBlock, prependSkillsToPrompt } from "./skills.ts";
 import type { SkillInfo } from "./skills.ts";
@@ -44,6 +46,8 @@ export interface RunDiscussionOptions {
   config: McliConfig;
   rounds: number;
   synthesize: boolean;
+  /** Pause other agents and auto-wait/retry when any participant hits a usage/rate limit (default true). */
+  waitOnRateLimit?: boolean;
   signal: AbortSignal;
   /** Runs participants in parallel within each round (default true; set false for sequential terminal stdout). */
   parallel?: boolean;
@@ -79,6 +83,14 @@ export interface RunDiscussionOptions {
     roundLabel: string;
     request: DetectedPermissionRequest;
   }) => Promise<PermissionApprovalDecision>;
+  onRateLimitWait?: (info: {
+    index: number;
+    target: AgentTarget;
+    participantLabel: string;
+    roundLabel: string;
+    rateLimit: DetectedRateLimit;
+    attempt: number;
+  }) => Promise<RateLimitWaitAction>;
   onUserInputRequest?: (info: {
     index: number;
     target: AgentTarget;
@@ -206,6 +218,7 @@ export async function runAgentDiscussion(
     new Set([...(opts.config.allowedDirs ?? []), ...(opts.allowedDirs ?? [])]),
   );
   let sessionPerm: PermissionMode = opts.config.permissionMode;
+  const shouldWaitOnRateLimit = opts.waitOnRateLimit ?? opts.config.waitOnRateLimit !== false;
   const userClarifications: string[] = [];
 
   const drainSteeringNotes = (roundLabel: string): void => {
@@ -361,6 +374,50 @@ export async function runAgentDiscussion(
       for (let idx = 0; idx < opts.targets.length; idx++) {
         if (opts.signal.aborted) break;
         roundRuns.push(await runOne(opts.targets[idx], idx));
+      }
+    }
+
+    // Rate-limit barrier: if ANY participant hit a usage/rate limit in this round, pause ALL other agents
+    // before advancing to the next round, wait for reset/backoff, and retry ONLY the rate-limited participant(s).
+    if (shouldWaitOnRateLimit && !opts.signal.aborted) {
+      for (let idx = 0; idx < roundRuns.length; idx++) {
+        let attempt = 0;
+        while (!opts.signal.aborted) {
+          const runItem = roundRuns[idx];
+          if (runItem.entry.result.aborted) break;
+          const rateLimit = detectRateLimit({
+            text: runItem.entry.result.text,
+            error: runItem.entry.result.error,
+            attempt: attempt + 1,
+          });
+          if (!rateLimit) break;
+
+          attempt++;
+          const action: RateLimitWaitAction = opts.onRateLimitWait
+            ? await opts.onRateLimitWait({
+                index: idx,
+                target: runItem.entry.target,
+                participantLabel: runItem.entry.label,
+                roundLabel: runItem.entry.roundLabel,
+                rateLimit,
+                attempt,
+              })
+            : await waitWithAbort(rateLimit.retryAfterMs, opts.signal);
+
+          if (opts.signal.aborted || action === "abort" || action === "skip") {
+            break;
+          }
+
+          const retryRes = await runParticipant(
+            runItem.entry.target,
+            idx,
+            runItem.entry.roundLabel,
+            runItem.prompt,
+            runItem.rawForApi,
+            { isRetry: true },
+          );
+          runItem.entry = { ...runItem.entry, result: retryRes };
+        }
       }
     }
 
@@ -538,6 +595,38 @@ export async function runAgentDiscussion(
     }).trim();
 
     let synthRes = await runParticipant(synthTarget, 0, roundLabel, synthPrompt, synthRaw);
+
+    if (shouldWaitOnRateLimit && !opts.signal.aborted) {
+      let synthAttempt = 0;
+      while (!opts.signal.aborted && !synthRes.aborted) {
+        const rateLimit = detectRateLimit({
+          text: synthRes.text,
+          error: synthRes.error,
+          attempt: synthAttempt + 1,
+        });
+        if (!rateLimit) break;
+
+        synthAttempt++;
+        const action: RateLimitWaitAction = opts.onRateLimitWait
+          ? await opts.onRateLimitWait({
+              index: 0,
+              target: synthTarget,
+              participantLabel: formatTargetLabel(synthTarget),
+              roundLabel,
+              rateLimit,
+              attempt: synthAttempt,
+            })
+          : await waitWithAbort(rateLimit.retryAfterMs, opts.signal);
+
+        if (opts.signal.aborted || action === "abort" || action === "skip") {
+          break;
+        }
+
+        synthRes = await runParticipant(synthTarget, 0, roundLabel, synthPrompt, synthRaw, {
+          isRetry: true,
+        });
+      }
+    }
 
     if (opts.onPermissionRequest && !opts.signal.aborted && !synthRes.aborted) {
       const detected = detectPermissionRequest({

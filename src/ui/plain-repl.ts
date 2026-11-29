@@ -19,6 +19,7 @@ import {
   resolveExistingDir,
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
+import { detectRateLimit, formatWaitDuration, waitWithAbort } from "../rate-limit.ts";
 import {
   detectUserQuestion,
   formatUserClarificationBlock,
@@ -337,6 +338,17 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
           ? async ({ participantLabel, roundLabel, request }) =>
               opts.onPermissionRequest!({ participantLabel, roundLabel, request })
           : undefined,
+        onRateLimitWait: async ({ participantLabel, roundLabel, rateLimit, attempt }) => {
+          const waitStr = formatWaitDuration(rateLimit.retryAfterMs);
+          process.stderr.write(
+            style(
+              `\n  ⏳ ${participantLabel} [${roundLabel}] hit usage/rate limit (${rateLimit.excerpt}).\n` +
+                `     Pausing all other agents and retrying in ${waitStr} (attempt #${attempt} — press Ctrl+C to cancel)…\n`,
+              FG.brightMagenta,
+            ),
+          );
+          return waitWithAbort(rateLimit.retryAfterMs, controller.signal);
+        },
         onUserInputRequest: opts.onUserInputRequest
           ? async ({ participantLabel, roundLabel, question }) =>
               opts.onUserInputRequest!({ participantLabel, roundLabel, question })
@@ -488,6 +500,31 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
 
         if (streamedAnyText && !result.text.endsWith("\n")) {
           process.stdout.write("\n");
+        }
+
+        if (effectiveConfig.waitOnRateLimit !== false && !controller.signal.aborted) {
+          let rlAttempt = 0;
+          while (!controller.signal.aborted && !result.aborted) {
+            const rl = detectRateLimit({
+              text: result.text,
+              error: result.error,
+              attempt: rlAttempt + 1,
+            });
+            if (!rl) break;
+            rlAttempt++;
+            process.stderr.write(
+              style(
+                `\n  ⏳ ${formatTargetLabel(target)} hit usage/rate limit (${rl.excerpt}). Retrying in ${formatWaitDuration(rl.retryAfterMs)} (attempt #${rlAttempt} — Ctrl+C to cancel)…\n`,
+                FG.brightMagenta,
+              ),
+            );
+            const action = await waitWithAbort(rl.retryAfterMs, controller.signal);
+            if (controller.signal.aborted || action !== "retry") break;
+            result = await runAdapterOnce(effectiveAllowedDirs, effectiveConfig.permissionMode, true);
+            if (streamedAnyText && !result.text.endsWith("\n")) {
+              process.stdout.write("\n");
+            }
+          }
         }
 
         if (!controller.signal.aborted && !result.aborted) {
@@ -886,6 +923,23 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
         }
       } else if (cmd === "discuss" || cmd === "discussion") {
         const parts = args.split(/\s+/).filter(Boolean);
+        if (parts[0] === "wait") {
+          const next =
+            parts[1] === "on"
+              ? true
+              : parts[1] === "off"
+                ? false
+                : !(opts.config.waitOnRateLimit !== false);
+          opts.config.waitOnRateLimit = next;
+          saveConfig(opts.config);
+          console.log(
+            style(
+              `Rate-limit wait barrier: ${next ? "ON (other agents wait when any agent hits a limit)" : "OFF"} (saved).`,
+              FG.cyan,
+            ),
+          );
+          continue;
+        }
         if (parts[0] === "on") {
           agentDiscussion = true;
         } else if (parts[0] === "off") {
