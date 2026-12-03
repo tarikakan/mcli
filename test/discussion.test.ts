@@ -212,4 +212,71 @@ describe("multi-firm/model parsing & --agent discussion", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("runs agent discussion cleanly with agy enforcing --print=<prompt> flag semantics", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcli-disc-agy-"));
+    try {
+      const mockAgy = createMockBin(
+        tmpDir,
+        "agy",
+        `
+        const args = process.argv.slice(2);
+        const barePrintIdx = args.indexOf("--print");
+        if (barePrintIdx !== -1 && (args[barePrintIdx + 1] || "").startsWith("--")) {
+          process.stderr.write('Error: --print took "' + args[barePrintIdx + 1] + '" as its prompt\\n');
+          process.exit(2);
+        }
+        const printArg = args.find((a) => a.startsWith("--print="));
+        if (!printArg) {
+          process.stderr.write("Error: missing --print=<prompt>\\n");
+          process.exit(2);
+        }
+        const prompt = printArg.slice("--print=".length);
+        const reply = prompt.includes("Instructions for Final Synthesis")
+          ? "AGY_SYNTH: saw_claude=" + prompt.includes("CLAUDE_R1")
+          : prompt.includes("<agent_discussion")
+            ? "AGY_R2: saw_claude=" + prompt.includes("CLAUDE_R1")
+            : "AGY_R1";
+        console.log(JSON.stringify({ type: "delta", text: reply }));
+        `,
+      );
+      const mockClaude = createMockBin(
+        tmpDir,
+        "claude",
+        `
+        const args = process.argv.slice(2);
+        const prompt = args[args.indexOf("-p") + 1] || "";
+        const reply = prompt.includes("<agent_discussion")
+          ? "CLAUDE_R2: saw_agy=" + prompt.includes("AGY_R1")
+          : "CLAUDE_R1";
+        console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: reply }] } }));
+        `,
+      );
+
+      const config = createDefaultConfig();
+      config.agents.agy = { command: mockAgy, outputMode: "stream-json" };
+      config.agents.claude = { command: mockClaude, outputMode: "stream-json" };
+
+      const res = await runAgentDiscussion({
+        targets: [{ agent: "agy" }, { agent: "claude" }],
+        userPrompt: "compare architectures",
+        history: [],
+        cwd: tmpDir,
+        config,
+        rounds: 2,
+        synthesize: true,
+        signal: new AbortController().signal,
+      });
+
+      assert.equal(res.hadError, false);
+      assert.equal(res.messages.length, 5);
+      assert.equal(res.messages[0].content, "AGY_R1");
+      assert.equal(res.messages[1].content, "CLAUDE_R1");
+      assert.equal(res.messages[2].content, "AGY_R2: saw_claude=true");
+      assert.equal(res.messages[3].content, "CLAUDE_R2: saw_agy=true");
+      assert.equal(res.messages[4].content, "AGY_SYNTH: saw_claude=true");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

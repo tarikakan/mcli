@@ -44,7 +44,7 @@ export const agyAdapter: AgentAdapter = {
     if (opts.config.args && opts.config.args.length > 0) {
       args = expandArgTemplate(opts.config.args, opts.prompt);
     } else {
-      args = ["--print"];
+      args = [];
       if (outputMode === "stream-json") {
         args.push("--output-format", "stream-json");
       } else {
@@ -74,7 +74,7 @@ export const agyAdapter: AgentAdapter = {
       if (extra.length) {
         args.push(...extra);
       }
-      args.push(opts.prompt);
+      args.push(`--print=${opts.prompt}`);
     }
 
     return runCliProcess({

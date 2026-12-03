@@ -292,4 +292,37 @@ describe("adapters end-to-end", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("attaches prompt directly to --print=<prompt> for agy so --output-format is not consumed as prompt", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcli-agy-print-"));
+    try {
+      const mockAgy = createMockBin(
+        tmpDir,
+        "agy",
+        `process.stdout.write(JSON.stringify(process.argv.slice(2)) + "\\n");`,
+      );
+      const ctrl = new AbortController();
+      const prompt = "--discuss multiline\nprompt with = sign";
+
+      const res = await getAdapter("agy").run({
+        prompt,
+        rawUserPrompt: prompt,
+        history: [],
+        cwd: tmpDir,
+        model: "gemini-2.5-pro",
+        permissionMode: "edit",
+        config: { command: mockAgy, outputMode: "text" },
+        signal: ctrl.signal,
+        onEvent: () => {},
+      });
+
+      assert.equal(res.error, undefined);
+      const args = JSON.parse(res.text.trim()) as string[];
+      assert.equal(args.includes("--print"), false, "should not pass bare --print");
+      assert.deepEqual(args.slice(0, 2), ["--output-format", "text"]);
+      assert.equal(args[args.length - 1], `--print=${prompt}`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
