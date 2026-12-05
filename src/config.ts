@@ -124,6 +124,9 @@ export function loadConfig(): McliConfig {
       allowedDirs: Array.isArray(parsed.allowedDirs)
         ? parsed.allowedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
         : undefined,
+      allowedTools: Array.isArray(parsed.allowedTools)
+        ? parsed.allowedTools.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        : undefined,
       memory: {
         agent:
           parsed.memory?.agent === "auto" ||

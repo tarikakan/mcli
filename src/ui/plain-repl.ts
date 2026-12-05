@@ -15,13 +15,17 @@ import {
 import { discoverAllAgentModels, discoverModelsForAgent, resolveModelAlias } from "../models.ts";
 import {
   detectPermissionRequest,
+  isToolAllowRule,
   normalizeDirPath,
+  normalizeToolRule,
   resolveExistingDir,
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
 import { detectRateLimit, formatWaitDuration, waitWithAbort } from "../rate-limit.ts";
 import {
   detectUserQuestion,
+  extractApprovedChecklistPermissions,
+  formatChecklistItemLabel,
   formatUserClarificationBlock,
   summarizeUserDecision,
 } from "../user-input.ts";
@@ -264,6 +268,13 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
         .filter(Boolean),
     ),
   );
+  const effectiveAllowedTools = Array.from(
+    new Set(
+      [...(opts.config.allowedTools ?? []), ...(opts.session.allowedTools ?? [])]
+        .map((t) => normalizeToolRule(t))
+        .filter(Boolean),
+    ),
+  );
 
   // Merge session-pinned skills with per-turn --skill / $skill requests
   const requestedSkillNames = Array.from(
@@ -328,6 +339,7 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
         transcriptPath,
         skills: activeSkills,
         allowedDirs: effectiveAllowedDirs,
+        allowedTools: effectiveAllowedTools,
         cwd: opts.cwd,
         config: effectiveConfig,
         rounds,
@@ -404,11 +416,13 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
             error: msg.error,
             cwd: opts.cwd,
             alreadyAllowedDirs: effectiveAllowedDirs,
+            alreadyAllowedTools: effectiveAllowedTools,
             currentPerm: effectiveConfig.permissionMode,
+            agent: msg.agent,
           });
           if (det) {
             for (const d of det.requestedDirs) missingDirs.add(d);
-            if (det.needsFullPerm) needsFull = true;
+            if (det.needsFullPerm || det.requestedTools.length > 0) needsFull = true;
           }
         }
         const suggestion = [
@@ -457,6 +471,7 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
 
         const runAdapterOnce = async (
           allowedDirs: string[],
+          allowedTools: string[],
           permMode: PermissionMode,
           isRetry = false,
           extraSuffix?: string,
@@ -479,6 +494,7 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
             model: resolvedModel,
             permissionMode: permMode,
             allowedDirs,
+            allowedTools,
             sessionId: opts.session.agentSessions[agent],
             config: agentConfig,
             signal: controller.signal,
@@ -496,7 +512,11 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
           });
         };
 
-        let result = await runAdapterOnce(effectiveAllowedDirs, effectiveConfig.permissionMode);
+        let result = await runAdapterOnce(
+          effectiveAllowedDirs,
+          effectiveAllowedTools,
+          effectiveConfig.permissionMode,
+        );
 
         if (streamedAnyText && !result.text.endsWith("\n")) {
           process.stdout.write("\n");
@@ -520,61 +540,88 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
             );
             const action = await waitWithAbort(rl.retryAfterMs, controller.signal);
             if (controller.signal.aborted || action !== "retry") break;
-            result = await runAdapterOnce(effectiveAllowedDirs, effectiveConfig.permissionMode, true);
+            result = await runAdapterOnce(
+              effectiveAllowedDirs,
+              effectiveAllowedTools,
+              effectiveConfig.permissionMode,
+              true,
+            );
             if (streamedAnyText && !result.text.endsWith("\n")) {
               process.stdout.write("\n");
             }
           }
         }
 
-        if (!controller.signal.aborted && !result.aborted) {
+        let usedDirs = [...effectiveAllowedDirs];
+        let usedTools = [...effectiveAllowedTools];
+        let usedPerm: PermissionMode = effectiveConfig.permissionMode;
+        for (let permAttempt = 0; permAttempt < 3; permAttempt++) {
+          if (controller.signal.aborted || result.aborted) break;
+          if (
+            opts.onUserInputRequest &&
+            !(result.permissionDenials?.length) &&
+            detectUserQuestion(result.text)?.mode === "checklist"
+          ) {
+            break;
+          }
           const detected = detectPermissionRequest({
             text: result.text,
             error: result.error,
+            permissionDenials: result.permissionDenials,
             cwd: opts.cwd,
-            alreadyAllowedDirs: effectiveAllowedDirs,
-            currentPerm: effectiveConfig.permissionMode,
+            alreadyAllowedDirs: usedDirs,
+            alreadyAllowedTools: usedTools,
+            currentPerm: usedPerm,
+            agent,
           });
-          if (detected) {
-            if (opts.onPermissionRequest) {
-              const decision = await opts.onPermissionRequest({
-                participantLabel: formatTargetLabel(target),
-                request: detected,
-              });
-              if (!controller.signal.aborted && decision !== "decline") {
-                const retryDirs = Array.from(
-                  new Set([...effectiveAllowedDirs, ...detected.requestedDirs]),
-                );
-                const retryPerm: PermissionMode =
-                  decision === "full" || detected.needsFullPerm
-                    ? "full"
-                    : effectiveConfig.permissionMode;
-                if (decision === "session" || decision === "full") {
-                  for (const d of detected.requestedDirs) {
-                    if (!effectiveAllowedDirs.includes(d)) effectiveAllowedDirs.push(d);
-                  }
-                  if (decision === "full" || detected.needsFullPerm) {
-                    effectiveConfig.permissionMode = "full";
-                  }
-                }
-                result = await runAdapterOnce(retryDirs, retryPerm, true);
-                if (streamedAnyText && !result.text.endsWith("\n")) {
-                  process.stdout.write("\n");
-                }
+          if (!detected) break;
+          if (opts.onPermissionRequest) {
+            const decision = await opts.onPermissionRequest({
+              participantLabel: formatTargetLabel(target),
+              request: detected,
+            });
+            if (controller.signal.aborted || decision === "decline") break;
+            const retryDirs = Array.from(
+              new Set([...usedDirs, ...effectiveAllowedDirs, ...detected.requestedDirs]),
+            );
+            const retryTools = Array.from(
+              new Set([...usedTools, ...effectiveAllowedTools, ...detected.requestedTools]),
+            );
+            const retryPerm: PermissionMode =
+              decision === "full" || detected.needsFullPerm
+                ? "full"
+                : effectiveConfig.permissionMode;
+            if (decision === "session" || decision === "full") {
+              for (const d of detected.requestedDirs) {
+                if (!effectiveAllowedDirs.includes(d)) effectiveAllowedDirs.push(d);
               }
-            } else {
-              const dirFlags = detected.requestedDirs.map((d) => `--add-dir "${d}"`).join(" ");
-              const permFlag = detected.needsFullPerm ? "--yolo" : "";
-              const suggestion = [dirFlags, permFlag].filter(Boolean).join(" ");
-              if (suggestion) {
-                process.stderr.write(
-                  style(
-                    `\nHint: ${formatTargetLabel(target)} requested extra permissions (${detected.excerpt}). Re-run with: ${suggestion}\n`,
-                    FG.yellow,
-                  ),
-                );
+              for (const t of detected.requestedTools) {
+                if (!effectiveAllowedTools.includes(t)) effectiveAllowedTools.push(t);
+              }
+              if (decision === "full" || detected.needsFullPerm) {
+                effectiveConfig.permissionMode = "full";
               }
             }
+            usedDirs = retryDirs;
+            usedTools = retryTools;
+            usedPerm = retryPerm;
+            result = await runAdapterOnce(retryDirs, retryTools, retryPerm, true);
+            if (streamedAnyText && !result.text.endsWith("\n")) {
+              process.stdout.write("\n");
+            }
+          } else {
+            const dirFlags = detected.requestedDirs.map((d) => `--add-dir "${d}"`).join(" ");
+            const permFlag = detected.needsFullPerm || detected.requestedTools.length > 0 ? "--yolo" : "";
+            const suggestion = [dirFlags, permFlag].filter(Boolean).join(" ");
+            if (suggestion) {
+              process.stderr.write(
+                style(
+                  `\nHint: ${formatTargetLabel(target)} requested extra permissions (${detected.excerpt}). Re-run with: ${suggestion}\n`,
+                  FG.yellow,
+                ),
+              );
+            }
+            break;
           }
         }
 
@@ -593,9 +640,20 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
                 ),
               );
               const clarification = formatUserClarificationBlock(response, question);
+              const granted = extractApprovedChecklistPermissions(response, opts.cwd, agent);
+              for (const d of granted.allowedDirs) {
+                if (!effectiveAllowedDirs.includes(d)) effectiveAllowedDirs.push(d);
+              }
+              for (const t of granted.allowedTools) {
+                if (!effectiveAllowedTools.includes(t)) effectiveAllowedTools.push(t);
+              }
+              if (granted.needsFullPerm) {
+                effectiveConfig.permissionMode = "full";
+              }
               const extraSuffix = `Your previous message paused to ask:\n${result.text.trim()}\n\n${clarification}`;
               result = await runAdapterOnce(
                 effectiveAllowedDirs,
+                effectiveAllowedTools,
                 effectiveConfig.permissionMode,
                 true,
                 extraSuffix,
@@ -680,7 +738,8 @@ export interface PlainReplOptions {
 export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
   let activeAgent: AgentId = opts.initialAgent;
   let shareContext = opts.config.shareContext;
-  let permissionMode: PermissionMode = opts.permissionMode ?? opts.config.permissionMode;
+  let permissionMode: PermissionMode =
+    opts.permissionMode ?? opts.session.permissionMode ?? opts.config.permissionMode;
   let agentDiscussion = opts.agentDiscussion ?? opts.config.agentDiscussion;
   let discussionRounds = opts.discussionRounds ?? opts.config.discussionRounds;
   const modelOverrides: Partial<Record<AgentId, string>> = { ...opts.agentModels };
@@ -867,18 +926,30 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
           shareContext = !shareContext;
           console.log(style(`Shared cross-agent context: ${shareContext ? "ON" : "OFF"}`, FG.cyan));
         }
+      } else if (cmd === "yolo") {
+        permissionMode = "full";
+        opts.session.permissionMode = "full";
+        saveSession(opts.session);
+        console.log(
+          style(
+            'Permission mode set to "full" (--yolo) for this session. Use /perm full for global default.',
+            FG.green,
+          ),
+        );
       } else if (cmd === "perm" || cmd === "permission" || cmd === "permissions") {
         const parsedPerm = parsePermissionModeValue(args);
         if (!args) {
           console.log(
             style(
-              `Permission mode: ${permissionMode} (use /perm read-only | /perm edit | /perm full)`,
+              `Permission mode: ${permissionMode} (use /perm read-only | /perm edit | /perm full, or /yolo for session)`,
               FG.cyan,
             ),
           );
         } else if (parsedPerm) {
           permissionMode = parsedPerm;
+          opts.session.permissionMode = parsedPerm;
           opts.config.permissionMode = parsedPerm;
+          saveSession(opts.session);
           saveConfig(opts.config);
           console.log(style(`Permission mode set to "${permissionMode}" (saved to ~/.mcli/config.json).`, FG.green));
         } else {
@@ -889,36 +960,61 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
         const parts = trimmedArgs.split(/\s+/).filter(Boolean);
         const sub = (parts[0] || "list").toLowerCase();
         if (!trimmedArgs || sub === "list" || sub === "show") {
-          console.log(style("\nAllowed Directories (--add-dir):", BOLD));
+          console.log(style("\nAllowed Directories (--add-dir) & Tool Rules (--allowedTools):", BOLD));
           console.log(`  Workspace (cwd): ${opts.cwd}`);
-          console.log(`  Session allowed: ${(opts.session.allowedDirs ?? []).join(", ") || "none"}`);
-          console.log(`  Config default:  ${(opts.config.allowedDirs ?? []).join(", ") || "none"}\n`);
+          console.log(`  Session dirs:    ${(opts.session.allowedDirs ?? []).join(", ") || "none"}`);
+          console.log(`  Config dirs:     ${(opts.config.allowedDirs ?? []).join(", ") || "none"}`);
+          console.log(`  Session tools:   ${(opts.session.allowedTools ?? []).join(", ") || "none"}`);
+          console.log(`  Config tools:    ${(opts.config.allowedTools ?? []).join(", ") || "none"}\n`);
         } else if (sub === "clear") {
           opts.session.allowedDirs = [];
+          opts.session.allowedTools = [];
           saveSession(opts.session);
-          console.log(style("Cleared session-allowed directories.", FG.green));
+          console.log(style("Cleared session-allowed directories and tool rules.", FG.green));
         } else if ((sub === "remove" || sub === "rm" || sub === "del") && parts.length >= 2) {
-          const norm = normalizeDirPath(trimmedArgs.replace(/^(?:remove|rm|del)\s+/i, ""), opts.cwd);
-          opts.session.allowedDirs = (opts.session.allowedDirs ?? []).filter(
-            (d) => normalizeDirPath(d, opts.cwd) !== norm,
-          );
-          saveSession(opts.session);
-          console.log(style(`Removed ${norm}`, FG.cyan));
-        } else {
-          const rawPath = sub === "add" && parts.length >= 2 ? trimmedArgs.replace(/^add\s+/i, "") : trimmedArgs;
-          const existing = resolveExistingDir(rawPath, opts.cwd);
-          const targetDir = existing ?? normalizeDirPath(rawPath, opts.cwd);
-          if (targetDir) {
-            opts.session.allowedDirs = Array.from(new Set([...(opts.session.allowedDirs ?? []), targetDir]));
-            saveSession(opts.session);
-            console.log(
-              style(
-                existing
-                  ? `Allowed directory for session: ${targetDir}`
-                  : `Added ${targetDir} (warning: path does not exist yet).`,
-                existing ? FG.green : FG.yellow,
-              ),
+          const rawTarget = trimmedArgs.replace(/^(?:remove|rm|del)\s+/i, "");
+          if (isToolAllowRule(rawTarget)) {
+            const normTool = normalizeToolRule(rawTarget);
+            opts.session.allowedTools = (opts.session.allowedTools ?? []).filter(
+              (t) => normalizeToolRule(t) !== normTool,
             );
+            saveSession(opts.session);
+            console.log(style(`Removed tool rule ${normTool}`, FG.cyan));
+          } else {
+            const norm = normalizeDirPath(rawTarget, opts.cwd);
+            opts.session.allowedDirs = (opts.session.allowedDirs ?? []).filter(
+              (d) => normalizeDirPath(d, opts.cwd) !== norm,
+            );
+            saveSession(opts.session);
+            console.log(style(`Removed ${norm}`, FG.cyan));
+          }
+        } else {
+          const rawTarget = sub === "add" && parts.length >= 2 ? trimmedArgs.replace(/^add\s+/i, "") : trimmedArgs;
+          const toolTokens = rawTarget
+            .split(/[,\s]+/)
+            .map((t) => normalizeToolRule(t))
+            .filter(Boolean);
+          if (toolTokens.length > 0 && toolTokens.every((t) => isToolAllowRule(t))) {
+            opts.session.allowedTools = Array.from(
+              new Set([...(opts.session.allowedTools ?? []), ...toolTokens]),
+            );
+            saveSession(opts.session);
+            console.log(style(`Allowed tool rule(s) for session: ${toolTokens.join(", ")}`, FG.green));
+          } else {
+            const existing = resolveExistingDir(rawTarget, opts.cwd);
+            const targetDir = existing ?? normalizeDirPath(rawTarget, opts.cwd);
+            if (targetDir) {
+              opts.session.allowedDirs = Array.from(new Set([...(opts.session.allowedDirs ?? []), targetDir]));
+              saveSession(opts.session);
+              console.log(
+                style(
+                  existing
+                    ? `Allowed directory for session: ${targetDir}`
+                    : `Added ${targetDir} (warning: path does not exist yet).`,
+                  existing ? FG.green : FG.yellow,
+                ),
+              );
+            }
           }
         }
       } else if (cmd === "discuss" || cmd === "discussion") {
@@ -1160,6 +1256,9 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
         `\n${style("⚠ Permission Request", BOLD, FG.brightYellow)} — ${info.participantLabel}${info.roundLabel ? ` [${info.roundLabel}]` : ""}`,
       );
       console.log(`  Requested: ${info.request.excerpt}`);
+      if (info.request.requestedTools.length > 0) {
+        console.log(`  Tools:     ${info.request.requestedTools.join(", ")}`);
+      }
       if (info.request.requestedDirs.length > 0) {
         console.log(`  Directory: ${info.request.requestedDirs.join(", ")}`);
       }
@@ -1177,7 +1276,13 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
         opts.session.allowedDirs = Array.from(
           new Set([...(opts.session.allowedDirs ?? []), ...info.request.requestedDirs]),
         );
-        if (info.request.needsFullPerm) permissionMode = "full";
+        opts.session.allowedTools = Array.from(
+          new Set([...(opts.session.allowedTools ?? []), ...info.request.requestedTools]),
+        );
+        if (info.request.needsFullPerm) {
+          permissionMode = "full";
+          opts.session.permissionMode = "full";
+        }
         saveSession(opts.session);
         return "session";
       }
@@ -1185,7 +1290,11 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
         opts.session.allowedDirs = Array.from(
           new Set([...(opts.session.allowedDirs ?? []), ...info.request.requestedDirs]),
         );
+        opts.session.allowedTools = Array.from(
+          new Set([...(opts.session.allowedTools ?? []), ...info.request.requestedTools]),
+        );
         permissionMode = "full";
+        opts.session.permissionMode = "full";
         saveSession(opts.session);
         return "full";
       }
@@ -1199,6 +1308,77 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
     }): Promise<UserInputResponse> => {
       if (closed || !process.stdin.isTTY) return { skipped: true };
       const { question } = info;
+      const checklistItems = question.checklistItems ?? [];
+      const isChecklist = question.mode === "checklist" && checklistItems.length > 0;
+      if (isChecklist) {
+        console.log(
+          `\n${style("❓ Approve / Reject Items", BOLD, FG.brightCyan)} — ${info.participantLabel}${info.roundLabel ? ` [${info.roundLabel}]` : ""}`,
+        );
+        if (question.questions[0]) {
+          console.log(`  ${style(question.questions[0] + ":", BOLD, FG.brightYellow)}`);
+        }
+        for (const item of checklistItems) {
+          console.log(
+            `  ${style("[✓]", BOLD, FG.brightGreen)} ${style(`[${item.index}]`, BOLD, FG.brightCyan)} ${formatChecklistItemLabel(item)}`,
+          );
+        }
+        const raw = await new Promise<string>((resolve) => {
+          rl.question(
+            style(
+              `  Enter/all=approve all • none=reject all • "-3 -5"=reject #3,#5 • "only 1,2" • or note ("s"=skip): `,
+              FG.brightCyan,
+            ),
+            (ans) => resolve(ans.trim()),
+          );
+        });
+        const lower = raw.toLowerCase();
+        if (lower === "s" || lower === "skip") return { skipped: true };
+        if (!raw || lower === "all" || lower === "y" || lower === "yes") {
+          return {
+            checklistDecisions: checklistItems.map((item) => ({ item, approved: true })),
+          };
+        }
+        if (lower === "none" || lower === "n" || lower === "no" || lower === "reject") {
+          return {
+            checklistDecisions: checklistItems.map((item) => ({ item, approved: false })),
+          };
+        }
+        const onlyMatch = raw.match(/^only\s+([\d,\s]+)(?:[;:\s]+(.*))?$/i);
+        if (onlyMatch) {
+          const allowSet = new Set(
+            onlyMatch[1]
+              .split(/[,\s]+/)
+              .map((n) => Number.parseInt(n, 10))
+              .filter(Number.isFinite),
+          );
+          return {
+            checklistDecisions: checklistItems.map((item) => ({
+              item,
+              approved: allowSet.has(item.index),
+            })),
+            note: onlyMatch[2]?.trim() || undefined,
+          };
+        }
+        const rejectTokens = Array.from(raw.matchAll(/(?:^|\s)-(\d+)\b/g)).map((m) =>
+          Number.parseInt(m[1], 10),
+        );
+        if (rejectTokens.length > 0) {
+          const rejectSet = new Set(rejectTokens);
+          const remainingNote = raw.replace(/(?:^|\s)-\d+\b/g, " ").trim() || undefined;
+          return {
+            checklistDecisions: checklistItems.map((item) => ({
+              item,
+              approved: !rejectSet.has(item.index),
+            })),
+            note: remainingNote,
+          };
+        }
+        return {
+          checklistDecisions: checklistItems.map((item) => ({ item, approved: true })),
+          note: raw,
+        };
+      }
+
       console.log(
         `\n${style("❓ Decision Needed", BOLD, FG.brightCyan)} — ${info.participantLabel}${info.roundLabel ? ` [${info.roundLabel}]` : ""}`,
       );

@@ -82,6 +82,63 @@ describe("parseNdjsonLine", () => {
     const events = parseNdjsonLine("Plain text line from CLI", state, "generic");
     assert.deepEqual(events, [{ type: "text", text: "Plain text line from CLI\n" }]);
   });
+
+  it("extracts Claude stream-json permission_denials and tool_result denials regardless of chat language", () => {
+    const state = createStreamParserState();
+
+    parseNdjsonLine(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            { type: "tool_use", id: "tu_1", name: "Bash", input: { command: "python3 build_v6.py" } },
+          ],
+        },
+      }),
+      state,
+      "claude",
+    );
+
+    const userEvents = parseNdjsonLine(
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tu_1",
+              is_error: true,
+              content: "Claude requested permissions to use Bash, but you haven't granted it yet.",
+            },
+          ],
+        },
+      }),
+      state,
+      "claude",
+    );
+
+    const resultEvents = parseNdjsonLine(
+      JSON.stringify({
+        type: "result",
+        result: "Yapamadım.",
+        permission_denials: [
+          { tool_name: "Bash", tool_use_id: "tu_2", tool_input: { command: "unzip report.docx" } },
+          { tool_name: "Read", tool_use_id: "tu_3", tool_input: { file_path: "/Volumes/Data/r.docx" } },
+        ],
+      }),
+      state,
+      "claude",
+    );
+
+    const denials = [...userEvents, ...resultEvents]
+      .filter((e) => e.type === "permission_denial" && e.denial)
+      .map((e) => e.denial!);
+
+    assert.ok(denials.some((d) => d.allowRule === "Bash(python3:*)"));
+    assert.ok(denials.some((d) => d.allowRule === "Bash(unzip:*)"));
+    assert.ok(denials.some((d) => d.toolName === "Read" && d.detail === "/Volumes/Data/r.docx"));
+  });
 });
 
 describe("parseOpenAiSseLine", () => {

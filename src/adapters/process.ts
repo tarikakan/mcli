@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createStreamParserState, parseNdjsonLine } from "../stream-parser.ts";
-import type { AgentRunResult, StreamEvent, ToolEvent } from "../types.ts";
+import type { AgentRunResult, PermissionDenial, StreamEvent, ToolEvent } from "../types.ts";
 
 export interface SpawnCliOptions {
   binary: string;
@@ -20,11 +21,28 @@ function buildEnrichedEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const home = os.homedir();
   const extraPaths = [
     path.join(home, ".local", "bin"),
+    path.join(home, ".cargo", "bin"),
+    path.join(home, ".bun", "bin"),
     path.join(home, ".kimi-code", "bin"),
     path.join(home, ".npm-global", "bin"),
     "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
     "/usr/local/bin",
+    "/usr/local/sbin",
   ];
+  const conditionalPaths = [
+    path.join(home, ".pyenv", "shims"),
+    "/Applications/LibreOffice.app/Contents/MacOS",
+    "/Library/TeX/texbin",
+    "/opt/local/bin",
+  ];
+  for (const dir of conditionalPaths) {
+    try {
+      if (fs.existsSync(dir)) extraPaths.push(dir);
+    } catch {
+      // ignore inaccessible dirs
+    }
+  }
   const currentPath = process.env.PATH || "";
   const parts = currentPath.split(path.delimiter).filter(Boolean);
   for (const p of extraPaths) {
@@ -56,6 +74,7 @@ export async function runCliProcess(opts: SpawnCliOptions): Promise<AgentRunResu
   const start = Date.now();
   const state = createStreamParserState();
   const tools: ToolEvent[] = [];
+  const permissionDenials: PermissionDenial[] = [];
   let sessionId: string | undefined;
   let errorMessage: string | undefined;
   let aborted = false;
@@ -65,6 +84,8 @@ export async function runCliProcess(opts: SpawnCliOptions): Promise<AgentRunResu
       sessionId = ev.sessionId;
     } else if (ev.type === "tool" && ev.toolName) {
       tools.push({ name: ev.toolName, detail: ev.toolDetail });
+    } else if (ev.type === "permission_denial" && ev.denial) {
+      permissionDenials.push(ev.denial);
     } else if (ev.type === "error" && ev.text) {
       errorMessage = ev.text;
     }
@@ -188,6 +209,7 @@ export async function runCliProcess(opts: SpawnCliOptions): Promise<AgentRunResu
         text: state.emittedText.trimEnd(),
         reasoning: state.emittedReasoning.trimEnd(),
         tools,
+        permissionDenials: permissionDenials.length > 0 ? permissionDenials : undefined,
         sessionId,
         durationMs: Date.now() - start,
         error: errorMessage,

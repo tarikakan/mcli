@@ -239,3 +239,97 @@ if (allowed !== ${JSON.stringify(externalDir)}) {
     fs.rmSync(externalDir, { recursive: true, force: true });
   }
 });
+
+test("detectPermissionRequest detects Turkish non-interactive denials, extracts Bash tool rules, and ignores macOS binary paths as dirs", () => {
+  const turkishReply = `
+    "Uygula" dediniz ama raporu yine değiştiremedim. Belgede hiçbir değişiklik yok ve v6 nüshası üretilmedi.
+
+    Engel geçen seferkiyle aynı. Bu oturum etkileşimsiz çalışıyor ve dosyaya dokunan her komut, onay verilemediği için reddediliyor. Bu turda engellenenler:
+    • python3 : kurulu (3.9) ama çalıştırılamıyor
+    • unzip : .docx dosyasını açıp içindeki metni okuyamıyorum
+    • uv ve soffice : bu oturumun PATH'inde hiç bulunamadı.
+
+    2. İzin listesi. Rapor klasöründeki .claude/settings.local.json dosyasına şunu ekleyin:
+    {
+      "permissions": {
+        "allow": ["Bash(python3:*)", "Bash(unzip:*)", "Bash(uv:*)", "Bash(soffice:*)"]
+      }
+    }
+    Ayrıca LibreOffice kuruluysa, soffice yerine /Applications/LibreOffice.app/Contents/MacOS/soffice yolunu kullanmam için izin verin.
+  `;
+
+  const detected = detectPermissionRequest({
+    text: turkishReply,
+    cwd: "/Users/alice/report",
+    alreadyAllowedDirs: [],
+    alreadyAllowedTools: [],
+    currentPerm: "edit",
+    agent: "claude",
+  });
+
+  assert.ok(detected, "expected Turkish permission denial to be detected");
+  assert.deepEqual(detected.requestedDirs, [], "should not treat macOS .app binary path as --add-dir");
+  assert.deepEqual(detected.requestedTools, [
+    "Bash(python3:*)",
+    "Bash(unzip:*)",
+    "Bash(uv:*)",
+    "Bash(soffice:*)",
+    "Bash(/Applications/LibreOffice.app/Contents/MacOS/soffice:*)",
+  ]);
+  assert.equal(detected.needsFullPerm, false);
+
+  // For non-Claude agents that lack --allowedTools, should escalate to needsFullPerm
+  const codexDet = detectPermissionRequest({
+    text: turkishReply,
+    cwd: "/Users/alice/report",
+    alreadyAllowedDirs: [],
+    currentPerm: "edit",
+    agent: "codex",
+  });
+  assert.ok(codexDet);
+  assert.equal(codexDet.needsFullPerm, true);
+  assert.deepEqual(codexDet.requestedTools, []);
+});
+
+test("detectPermissionRequest detects language-independent structured permissionDenials and claudeAdapter passes --allowedTools", async () => {
+  const detected = detectPermissionRequest({
+    text: "Yapamadım.",
+    permissionDenials: [
+      { toolName: "Bash", detail: "python3 build.py", allowRule: "Bash(python3:*)" },
+    ],
+    cwd: "/Users/alice/report",
+    alreadyAllowedDirs: [],
+    alreadyAllowedTools: [],
+    currentPerm: "edit",
+    agent: "claude",
+  });
+
+  assert.ok(detected);
+  assert.deepEqual(detected.requestedTools, ["Bash(python3:*)"]);
+
+  const tmpDir = makeTempDir("mcli-allowed-tools-");
+  try {
+    const fakeBin = makeFakeCliScript(
+      tmpDir,
+      "echo-args.mjs",
+      `process.stdout.write(JSON.stringify(process.argv.slice(2)) + "\\n");`,
+    );
+    const res = await claudeAdapter.run({
+      prompt: "apply changes",
+      rawUserPrompt: "apply changes",
+      history: [],
+      cwd: tmpDir,
+      permissionMode: "edit",
+      allowedTools: ["Bash(python3:*)", "Bash(unzip:*)"],
+      config: { command: fakeBin, outputMode: "text" },
+      signal: new AbortController().signal,
+      onEvent: () => {},
+    });
+    const args = JSON.parse(res.text.trim()) as string[];
+    assert.ok(args.includes("--allowedTools"));
+    assert.ok(args.includes("Bash(python3:*)"));
+    assert.ok(args.includes("Bash(unzip:*)"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

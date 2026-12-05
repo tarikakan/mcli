@@ -18,6 +18,7 @@ import type {
 } from "./types.ts";
 import {
   detectUserQuestion,
+  extractApprovedChecklistPermissions,
   formatUserClarificationBlock,
   summarizeUserDecision,
 } from "./user-input.ts";
@@ -42,6 +43,7 @@ export interface RunDiscussionOptions {
   transcriptPath?: string;
   skills?: SkillInfo[];
   allowedDirs?: string[];
+  allowedTools?: string[];
   cwd: string;
   config: McliConfig;
   rounds: number;
@@ -217,6 +219,9 @@ export async function runAgentDiscussion(
   const sessionAllowedDirs: string[] = Array.from(
     new Set([...(opts.config.allowedDirs ?? []), ...(opts.allowedDirs ?? [])]),
   );
+  const sessionAllowedTools: string[] = Array.from(
+    new Set([...(opts.config.allowedTools ?? []), ...(opts.allowedTools ?? [])]),
+  );
   let sessionPerm: PermissionMode = opts.config.permissionMode;
   const shouldWaitOnRateLimit = opts.waitOnRateLimit ?? opts.config.waitOnRateLimit !== false;
   const userClarifications: string[] = [];
@@ -231,7 +236,7 @@ export async function runAgentDiscussion(
     }
   };
 
-  const mergeDirs = (base: string[], extra: string[]): string[] =>
+  const mergeList = (base: string[], extra: string[]): string[] =>
     Array.from(new Set([...base, ...extra]));
 
   const runParticipant = async (
@@ -240,7 +245,12 @@ export async function runAgentDiscussion(
     roundLabel: string,
     prompt: string,
     rawUserPrompt: string,
-    overrides?: { allowedDirs?: string[]; permissionMode?: PermissionMode; isRetry?: boolean },
+    overrides?: {
+      allowedDirs?: string[];
+      allowedTools?: string[];
+      permissionMode?: PermissionMode;
+      isRetry?: boolean;
+    },
   ): Promise<AgentRunResult> => {
     const adapter = getAdapter(target.agent);
     const agentConfig = opts.config.agents[target.agent] ?? {};
@@ -259,6 +269,7 @@ export async function runAgentDiscussion(
       model: target.model,
       permissionMode: overrides?.permissionMode ?? sessionPerm,
       allowedDirs: overrides?.allowedDirs ?? sessionAllowedDirs,
+      allowedTools: overrides?.allowedTools ?? sessionAllowedTools,
       config: agentConfig,
       signal: opts.signal,
       onEvent: (event) => {
@@ -295,6 +306,7 @@ export async function runAgentDiscussion(
 
     const priorSnapshot = [...allEntries];
     const roundInitialAllowedDirs = [...sessionAllowedDirs];
+    const roundInitialAllowedTools = [...sessionAllowedTools];
     const roundInitialPerm = sessionPerm;
     if (round > 1) {
       drainSteeringNotes(roundLabel);
@@ -421,66 +433,91 @@ export async function runAgentDiscussion(
       }
     }
 
-    // Mid-discussion permission approval: if any participant was blocked on an external dir or shell perm,
+    // Mid-discussion permission approval: if any participant was blocked on an external dir, tool, or shell perm,
     // pause BEFORE advancing to the next round, ask the user, and immediately retry that participant if approved.
     if (opts.onPermissionRequest && !opts.signal.aborted) {
       for (let idx = 0; idx < roundRuns.length; idx++) {
         if (opts.signal.aborted) break;
         const runItem = roundRuns[idx];
-        if (runItem.entry.result.aborted) continue;
+        let usedDirs = [...roundInitialAllowedDirs];
+        let usedTools = [...roundInitialAllowedTools];
+        let usedPerm: PermissionMode = roundInitialPerm;
 
-        const detected = detectPermissionRequest({
-          text: runItem.entry.result.text,
-          error: runItem.entry.result.error,
-          cwd: opts.cwd,
-          alreadyAllowedDirs: roundInitialAllowedDirs,
-          currentPerm: roundInitialPerm,
-        });
-        if (!detected) continue;
+        for (let permAttempt = 0; permAttempt < 3; permAttempt++) {
+          if (opts.signal.aborted || runItem.entry.result.aborted) break;
+          if (
+            opts.onUserInputRequest &&
+            !(runItem.entry.result.permissionDenials?.length) &&
+            detectUserQuestion(runItem.entry.result.text)?.mode === "checklist"
+          ) {
+            break;
+          }
 
-        // If an earlier participant in this same round already got session-wide approval covering this exact request,
-        // retry automatically without prompting the user a second time.
-        const alreadySatisfiedBySession =
-          detected.requestedDirs.every((d) => sessionAllowedDirs.includes(d)) &&
-          (!detected.needsFullPerm || sessionPerm === "full");
-
-        let decision: PermissionApprovalDecision;
-        if (alreadySatisfiedBySession) {
-          decision = "session";
-        } else {
-          decision = await opts.onPermissionRequest({
-            index: idx,
-            target: runItem.entry.target,
-            participantLabel: runItem.entry.label,
-            roundLabel: runItem.entry.roundLabel,
-            request: detected,
+          const detected = detectPermissionRequest({
+            text: runItem.entry.result.text,
+            error: runItem.entry.result.error,
+            permissionDenials: runItem.entry.result.permissionDenials,
+            cwd: opts.cwd,
+            alreadyAllowedDirs: usedDirs,
+            alreadyAllowedTools: usedTools,
+            currentPerm: usedPerm,
+            agent: runItem.entry.target.agent,
           });
-        }
+          if (!detected) break;
 
-        if (opts.signal.aborted || decision === "decline") continue;
+          // If an earlier participant in this same round already got session-wide approval covering this exact request,
+          // retry automatically without prompting the user a second time.
+          const alreadySatisfiedBySession =
+            detected.requestedDirs.every((d) => sessionAllowedDirs.includes(d)) &&
+            detected.requestedTools.every((t) => sessionAllowedTools.includes(t)) &&
+            (!detected.needsFullPerm || sessionPerm === "full");
 
-        const retryDirs = mergeDirs(sessionAllowedDirs, detected.requestedDirs);
-        const retryPerm: PermissionMode =
-          decision === "full" || detected.needsFullPerm ? "full" : sessionPerm;
-
-        if (decision === "session" || decision === "full") {
-          for (const d of detected.requestedDirs) {
-            if (!sessionAllowedDirs.includes(d)) sessionAllowedDirs.push(d);
+          let decision: PermissionApprovalDecision;
+          if (alreadySatisfiedBySession) {
+            decision = "session";
+          } else {
+            decision = await opts.onPermissionRequest({
+              index: idx,
+              target: runItem.entry.target,
+              participantLabel: runItem.entry.label,
+              roundLabel: runItem.entry.roundLabel,
+              request: detected,
+            });
           }
-          if (decision === "full" || detected.needsFullPerm) {
-            sessionPerm = "full";
-          }
-        }
 
-        const retryRes = await runParticipant(
-          runItem.entry.target,
-          idx,
-          runItem.entry.roundLabel,
-          runItem.prompt,
-          runItem.rawForApi,
-          { allowedDirs: retryDirs, permissionMode: retryPerm, isRetry: true },
-        );
-        runItem.entry = { ...runItem.entry, result: retryRes };
+          if (opts.signal.aborted || decision === "decline") break;
+
+          const retryDirs = mergeList(mergeList(usedDirs, sessionAllowedDirs), detected.requestedDirs);
+          const retryTools = mergeList(mergeList(usedTools, sessionAllowedTools), detected.requestedTools);
+          const retryPerm: PermissionMode =
+            decision === "full" || detected.needsFullPerm ? "full" : sessionPerm;
+
+          if (decision === "session" || decision === "full") {
+            for (const d of detected.requestedDirs) {
+              if (!sessionAllowedDirs.includes(d)) sessionAllowedDirs.push(d);
+            }
+            for (const t of detected.requestedTools) {
+              if (!sessionAllowedTools.includes(t)) sessionAllowedTools.push(t);
+            }
+            if (decision === "full" || detected.needsFullPerm) {
+              sessionPerm = "full";
+            }
+          }
+
+          usedDirs = retryDirs;
+          usedTools = retryTools;
+          usedPerm = retryPerm;
+
+          const retryRes = await runParticipant(
+            runItem.entry.target,
+            idx,
+            runItem.entry.roundLabel,
+            runItem.prompt,
+            runItem.rawForApi,
+            { allowedDirs: retryDirs, allowedTools: retryTools, permissionMode: retryPerm, isRetry: true },
+          );
+          runItem.entry = { ...runItem.entry, result: retryRes };
+        }
       }
     }
 
@@ -515,6 +552,21 @@ export async function runAgentDiscussion(
           summary: summarizeUserDecision(response),
         });
 
+        const granted = extractApprovedChecklistPermissions(
+          response,
+          opts.cwd,
+          runItem.entry.target.agent,
+        );
+        for (const d of granted.allowedDirs) {
+          if (!sessionAllowedDirs.includes(d)) sessionAllowedDirs.push(d);
+        }
+        for (const t of granted.allowedTools) {
+          if (!sessionAllowedTools.includes(t)) sessionAllowedTools.push(t);
+        }
+        if (granted.needsFullPerm) {
+          sessionPerm = "full";
+        }
+
         const retryPrompt = `${runItem.prompt}\n\nYour previous message paused to ask:\n${runItem.entry.result.text.trim()}\n\n${clarificationBlock}`;
         const retryRaw = `${runItem.rawForApi}\n\n${clarificationBlock}`;
         const retryRes = await runParticipant(
@@ -523,7 +575,12 @@ export async function runAgentDiscussion(
           runItem.entry.roundLabel,
           retryPrompt,
           retryRaw,
-          { isRetry: true },
+          {
+            allowedDirs: sessionAllowedDirs,
+            allowedTools: sessionAllowedTools,
+            permissionMode: sessionPerm,
+            isRetry: true,
+          },
         );
         runItem.entry = { ...runItem.entry, result: retryRes };
       }
@@ -629,14 +686,22 @@ export async function runAgentDiscussion(
     }
 
     if (opts.onPermissionRequest && !opts.signal.aborted && !synthRes.aborted) {
-      const detected = detectPermissionRequest({
-        text: synthRes.text,
-        error: synthRes.error,
-        cwd: opts.cwd,
-        alreadyAllowedDirs: sessionAllowedDirs,
-        currentPerm: sessionPerm,
-      });
-      if (detected) {
+      let synthDirs = [...sessionAllowedDirs];
+      let synthTools = [...sessionAllowedTools];
+      let synthPerm: PermissionMode = sessionPerm;
+      for (let permAttempt = 0; permAttempt < 3; permAttempt++) {
+        if (opts.signal.aborted || synthRes.aborted) break;
+        const detected = detectPermissionRequest({
+          text: synthRes.text,
+          error: synthRes.error,
+          permissionDenials: synthRes.permissionDenials,
+          cwd: opts.cwd,
+          alreadyAllowedDirs: synthDirs,
+          alreadyAllowedTools: synthTools,
+          currentPerm: synthPerm,
+          agent: synthTarget.agent,
+        });
+        if (!detected) break;
         const decision = await opts.onPermissionRequest({
           index: 0,
           target: synthTarget,
@@ -644,22 +709,29 @@ export async function runAgentDiscussion(
           roundLabel,
           request: detected,
         });
-        if (!opts.signal.aborted && decision !== "decline") {
-          const retryDirs = mergeDirs(sessionAllowedDirs, detected.requestedDirs);
-          const retryPerm: PermissionMode =
-            decision === "full" || detected.needsFullPerm ? "full" : sessionPerm;
-          if (decision === "session" || decision === "full") {
-            for (const d of detected.requestedDirs) {
-              if (!sessionAllowedDirs.includes(d)) sessionAllowedDirs.push(d);
-            }
-            if (decision === "full" || detected.needsFullPerm) sessionPerm = "full";
+        if (opts.signal.aborted || decision === "decline") break;
+        const retryDirs = mergeList(mergeList(synthDirs, sessionAllowedDirs), detected.requestedDirs);
+        const retryTools = mergeList(mergeList(synthTools, sessionAllowedTools), detected.requestedTools);
+        const retryPerm: PermissionMode =
+          decision === "full" || detected.needsFullPerm ? "full" : sessionPerm;
+        if (decision === "session" || decision === "full") {
+          for (const d of detected.requestedDirs) {
+            if (!sessionAllowedDirs.includes(d)) sessionAllowedDirs.push(d);
           }
-          synthRes = await runParticipant(synthTarget, 0, roundLabel, synthPrompt, synthRaw, {
-            allowedDirs: retryDirs,
-            permissionMode: retryPerm,
-            isRetry: true,
-          });
+          for (const t of detected.requestedTools) {
+            if (!sessionAllowedTools.includes(t)) sessionAllowedTools.push(t);
+          }
+          if (decision === "full" || detected.needsFullPerm) sessionPerm = "full";
         }
+        synthDirs = retryDirs;
+        synthTools = retryTools;
+        synthPerm = retryPerm;
+        synthRes = await runParticipant(synthTarget, 0, roundLabel, synthPrompt, synthRaw, {
+          allowedDirs: retryDirs,
+          allowedTools: retryTools,
+          permissionMode: retryPerm,
+          isRetry: true,
+        });
       }
     }
 

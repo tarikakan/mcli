@@ -107,6 +107,8 @@ export interface McliConfig {
   permissionMode: PermissionMode;
   /** Extra external directories always passed via --add-dir to Claude, Codex & Agy */
   allowedDirs?: string[];
+  /** Tool permission rules always passed via --allowedTools (e.g. "Bash(python3:*)") */
+  allowedTools?: string[];
   memory: MemoryConfig;
   /** Extra directories to scan for SKILL.md skills */
   skillDirs?: string[];
@@ -116,6 +118,14 @@ export interface McliConfig {
 export interface ToolEvent {
   name: string;
   detail?: string;
+}
+
+export interface PermissionDenial {
+  toolName: string;
+  detail?: string;
+  /** Suggested Claude-style allow rule, e.g. "Bash(python3:*)" or "Read" */
+  allowRule?: string;
+  message?: string;
 }
 
 export interface ChatMessage {
@@ -150,13 +160,18 @@ export interface SessionData {
   pinnedSkills?: string[];
   /** Extra directories granted access for this session (--add-dir) */
   allowedDirs?: string[];
+  /** Tool allow rules granted for this session (--allowedTools, e.g. "Bash(python3:*)") */
+  allowedTools?: string[];
+  /** Session-level permission mode escalation persisted across resumes */
+  permissionMode?: PermissionMode;
 }
 
 export interface StreamEvent {
-  type: "text" | "reasoning" | "tool" | "status" | "session" | "error" | "done";
+  type: "text" | "reasoning" | "tool" | "permission_denial" | "status" | "session" | "error" | "done";
   text?: string;
   toolName?: string;
   toolDetail?: string;
+  denial?: PermissionDenial;
   sessionId?: string;
 }
 
@@ -180,6 +195,7 @@ export interface RunAgentOptions {
   model?: string;
   permissionMode?: PermissionMode;
   allowedDirs?: string[];
+  allowedTools?: string[];
   sessionId?: string;
   config: AgentConfig;
   signal: AbortSignal;
@@ -190,6 +206,7 @@ export interface AgentRunResult {
   text: string;
   reasoning: string;
   tools: ToolEvent[];
+  permissionDenials?: PermissionDenial[];
   sessionId?: string;
   durationMs: number;
   error?: string;

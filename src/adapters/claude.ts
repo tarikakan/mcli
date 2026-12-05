@@ -71,6 +71,20 @@ export const claudeAdapter: AgentAdapter = {
           args.push("--add-dir", dir);
         }
       }
+      const hasAllowedToolsFlag = extra.some(
+        (a) =>
+          a === "--allowedTools" ||
+          a.startsWith("--allowedTools=") ||
+          a === "--allowed-tools" ||
+          a.startsWith("--allowed-tools="),
+      );
+      if (!hasAllowedToolsFlag && opts.permissionMode !== "full" && opts.allowedTools?.length) {
+        for (const tool of opts.allowedTools) {
+          if (tool.trim()) {
+            args.push("--allowedTools", tool.trim());
+          }
+        }
+      }
       if (extra.length) {
         args.push(...extra);
       }

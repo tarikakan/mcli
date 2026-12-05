@@ -7,7 +7,9 @@ import { createDefaultConfig } from "../src/config.ts";
 import { runAgentDiscussion } from "../src/discussion.ts";
 import {
   detectUserQuestion,
+  extractApprovedChecklistPermissions,
   formatUserClarificationBlock,
+  summarizeUserDecision,
 } from "../src/user-input.ts";
 
 function makeTempDir(prefix: string): string {
@@ -189,6 +191,140 @@ if (prompt.includes('round="2"')) {
     assert.match(res.messages[2].content, /CODEX_R2: opt=true confirm=true steer=true/);
     assert.match(res.messages[3].content, /CLAUDE_R2: saw_codex_done=true saw_decision=true steer=true/);
     assert.match(res.messages[4].content, /SYNTHESIS: opt=true steer=true/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("detectUserQuestion parses 'What I need from you' checklist with nested Permissions and extracts permissions only for approved items", () => {
+  const agentReply = `
+    What I need from you
+
+    1. Subject: accept the spin-validation subject, or prefer the spectral reproduction as a
+    basic-tier project.
+    2. Framing: is a methods-leaning paper acceptable, with the spin-response physics as a secondary
+    result?
+    3. Permissions:
+       •  git init  with a snapshot commit in  nrqcd_py .
+       • Creating  /Volumes/TA_4TB/Hadrons/scientific_research_spin/ .
+       • Running  pytest .
+       • Adding the bug-reproduction tests. Steps 1–2 don't change the package source.
+  `;
+
+  const detected = detectUserQuestion(agentReply);
+  assert.ok(detected, "expected multi-item checklist to be detected");
+  assert.equal(detected.mode, "checklist");
+  assert.ok(detected.checklistItems);
+  assert.equal(detected.checklistItems.length, 6);
+
+  assert.equal(detected.checklistItems[0].category, "Subject");
+  assert.match(detected.checklistItems[0].text, /spin-validation subject.*basic-tier project/);
+  assert.equal(detected.checklistItems[1].category, "Framing");
+  assert.match(detected.checklistItems[1].text, /methods-leaning paper acceptable.*secondary result\?/);
+
+  assert.equal(detected.checklistItems[2].category, "Permissions");
+  assert.equal(detected.checklistItems[2].isPermission, true);
+  assert.match(detected.checklistItems[2].text, /git init/);
+
+  assert.equal(detected.checklistItems[3].category, "Permissions");
+  assert.match(detected.checklistItems[3].text, /\/Volumes\/TA_4TB\/Hadrons\/scientific_research_spin\//);
+
+  assert.equal(detected.checklistItems[4].category, "Permissions");
+  assert.match(detected.checklistItems[4].text, /Running pytest/);
+
+  assert.equal(detected.checklistItems[5].category, "Permissions");
+  assert.match(detected.checklistItems[5].text, /Adding the bug-reproduction tests/);
+
+  // User approves items 1, 2, 4, 5 and rejects items 3 (git init) and 6 (bug-repro tests)
+  const response = {
+    checklistDecisions: detected.checklistItems.map((item, idx) => ({
+      item,
+      approved: idx !== 2 && idx !== 5,
+    })),
+    note: "Accept spin-validation subject",
+  };
+
+  assert.equal(
+    summarizeUserDecision(response),
+    "approved 4/6 (rejected #3,#6) · Accept spin-validation subject",
+  );
+
+  const block = formatUserClarificationBlock(response, detected);
+  assert.match(block, /\[APPROVED\] Subject:/);
+  assert.match(block, /\[APPROVED\] Permissions: Running pytest/);
+  assert.match(block, /\[REJECTED\] Permissions: git init/);
+  assert.match(block, /\[REJECTED\] Permissions: Adding the bug-reproduction tests/);
+
+  const granted = extractApprovedChecklistPermissions(response, "/Users/alice/nrqcd_py", "claude");
+  assert.deepEqual(granted.allowedDirs, ["/Volumes/TA_4TB/Hadrons/scientific_research_spin"]);
+  assert.deepEqual(granted.allowedTools, ["Bash(pytest:*)"]);
+  assert.equal(granted.allowedTools.includes("Bash(git:*)"), false, "rejected git init must not be granted");
+});
+
+test("runAgentDiscussion applies approved checklist permissions (--allowedTools) and sends [APPROVED]/[REJECTED] on retry", async () => {
+  const tmpDir = makeTempDir("mcli-checklist-disc-");
+  try {
+    const fakeClaude = makeFakeCliScript(
+      tmpDir,
+      "fake-claude.mjs",
+      `
+const args = process.argv.slice(2);
+const pIdx = args.indexOf("-p");
+const prompt = pIdx !== -1 ? args[pIdx + 1] : "";
+const hasPytest = args.includes("Bash(pytest:*)");
+const hasGit = args.includes("Bash(git:*)");
+if (prompt.includes("<user_decision>")) {
+  const approvedPytest = prompt.includes("[APPROVED] Permissions: Running pytest.");
+  const rejectedGit = prompt.includes("[REJECTED] Permissions: git init in repo.");
+  process.stdout.write("CLAUDE_DONE: hasPytest=" + hasPytest + " hasGit=" + hasGit + " ok=" + (approvedPytest && rejectedGit) + "\\n");
+} else if (prompt.includes('round="2"') || prompt.includes("<agent_discussion_transcript>")) {
+  process.stdout.write("CLAUDE_FOLLOWUP\\n");
+} else {
+  process.stdout.write([
+    "What I need from you",
+    "",
+    "1. Subject: accept spin validation.",
+    "2. Permissions:",
+    "   • git init in repo.",
+    "   • Running pytest.",
+  ].join("\\n") + "\\n");
+}
+`,
+    );
+
+    const fakeCodex = makeFakeCliScript(
+      tmpDir,
+      "fake-codex.mjs",
+      `process.stdout.write("CODEX_OK\\n");`,
+    );
+
+    const config = createDefaultConfig();
+    config.agents.claude = { command: fakeClaude, outputMode: "text" };
+    config.agents.codex = { command: fakeCodex, outputMode: "text" };
+
+    const res = await runAgentDiscussion({
+      targets: [{ agent: "claude" }, { agent: "codex" }],
+      userPrompt: "Plan and execute spin study",
+      history: [],
+      cwd: tmpDir,
+      config,
+      rounds: 1,
+      synthesize: false,
+      signal: new AbortController().signal,
+      onUserInputRequest: async ({ question }) => {
+        assert.equal(question.mode, "checklist");
+        assert.equal(question.checklistItems?.length, 3);
+        return {
+          checklistDecisions: question.checklistItems!.map((item) => ({
+            item,
+            approved: !item.text.includes("git init"),
+          })),
+        };
+      },
+    });
+
+    assert.equal(res.hadError, false);
+    assert.match(res.messages[0].content, /CLAUDE_DONE: hasPytest=true hasGit=false ok=true/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

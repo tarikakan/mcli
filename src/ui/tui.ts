@@ -20,7 +20,9 @@ import {
 import type { ModelOption } from "../models.ts";
 import {
   detectPermissionRequest,
+  isToolAllowRule,
   normalizeDirPath,
+  normalizeToolRule,
   resolveExistingDir,
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
@@ -28,6 +30,8 @@ import { detectRateLimit, formatWaitDuration } from "../rate-limit.ts";
 import type { DetectedRateLimit, RateLimitWaitAction } from "../rate-limit.ts";
 import {
   detectUserQuestion,
+  extractApprovedChecklistPermissions,
+  formatChecklistItemLabel,
   formatUserClarificationBlock,
   summarizeUserDecision,
 } from "../user-input.ts";
@@ -94,6 +98,7 @@ const SLASH_COMMANDS = [
   "/status",
   "/agents",
   "/perm",
+  "/yolo",
   "/allow",
   "/skills",
   "/skill",
@@ -221,6 +226,7 @@ interface PendingUserInputState {
   roundLabel?: string;
   question: DetectedUserQuestion;
   selectedIndex: number;
+  checklistApproved: boolean[];
   noteInput: string;
   noteCursor: number;
   resolve: (response: UserInputResponse) => void;
@@ -307,7 +313,7 @@ export class UnifiedChatTui {
     this.cwd = opts.cwd;
     this.activeAgent = opts.initialAgent;
     this.shareContext = opts.config.shareContext;
-    this.permissionMode = opts.permissionMode ?? opts.config.permissionMode;
+    this.permissionMode = opts.permissionMode ?? opts.session.permissionMode ?? opts.config.permissionMode;
     this.agentDiscussion = opts.agentDiscussion ?? opts.config.agentDiscussion;
     this.discussionRounds = opts.discussionRounds ?? opts.config.discussionRounds;
     this.availability = detectAllAgents(opts.config);
@@ -898,6 +904,24 @@ export class UnifiedChatTui {
     return out;
   }
 
+  private getEffectiveAllowedTools(extraTools: string[] = []): string[] {
+    const combined = [
+      ...(this.config.allowedTools ?? []),
+      ...(this.session.allowedTools ?? []),
+      ...extraTools,
+    ];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const t of combined) {
+      const norm = normalizeToolRule(t);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+    return out;
+  }
+
   private grantSessionDirs(dirs: string[]): void {
     const current = new Set(this.session.allowedDirs ?? []);
     for (const d of dirs) {
@@ -905,6 +929,16 @@ export class UnifiedChatTui {
       if (norm) current.add(norm);
     }
     this.session.allowedDirs = Array.from(current);
+    saveSession(this.session);
+  }
+
+  private grantSessionTools(tools: string[]): void {
+    const current = new Set(this.session.allowedTools ?? []);
+    for (const t of tools) {
+      const norm = normalizeToolRule(t);
+      if (norm) current.add(norm);
+    }
+    this.session.allowedTools = Array.from(current);
     saveSession(this.session);
   }
 
@@ -923,11 +957,20 @@ export class UnifiedChatTui {
         resolve: (decision) => {
           this.pendingApproval = null;
           if (decision === "session" || decision === "full") {
+            let dirty = false;
             if (info.request.requestedDirs.length > 0) {
               this.grantSessionDirs(info.request.requestedDirs);
             }
+            if (info.request.requestedTools.length > 0) {
+              this.grantSessionTools(info.request.requestedTools);
+            }
             if (decision === "full" || info.request.needsFullPerm) {
               this.permissionMode = "full";
+              this.session.permissionMode = "full";
+              dirty = true;
+            }
+            if (dirty) {
+              saveSession(this.session);
             }
           }
           if (decision === "decline") {
@@ -1011,12 +1054,15 @@ export class UnifiedChatTui {
     question: DetectedUserQuestion;
   }): Promise<UserInputResponse> {
     return new Promise((resolve) => {
+      const isChecklist =
+        info.question.mode === "checklist" && (info.question.checklistItems?.length ?? 0) > 0;
       this.pendingUserInput = {
         agent: info.agent,
         participantLabel: info.participantLabel,
         roundLabel: info.roundLabel,
         question: info.question,
-        selectedIndex: info.question.recommendedIndex ?? 0,
+        selectedIndex: isChecklist ? 0 : (info.question.recommendedIndex ?? 0),
+        checklistApproved: (info.question.checklistItems ?? []).map((it) => it.defaultApproved),
         noteInput: "",
         noteCursor: 0,
         resolve: (response) => {
@@ -1046,6 +1092,10 @@ export class UnifiedChatTui {
     if (!state) return;
 
     const opts = state.question.options;
+    const checklistItems = state.question.checklistItems ?? [];
+    const isChecklist = state.question.mode === "checklist" && checklistItems.length > 0;
+    const itemCount = isChecklist ? checklistItems.length : opts.length;
+
     let i = 0;
     while (i < chunk.length) {
       const ch = chunk[i];
@@ -1080,10 +1130,10 @@ export class UnifiedChatTui {
         const csi = rest.match(/^\x1b\[([0-9;]*[A-Za-z~])/);
         if (csi) {
           const seq = csi[1];
-          if ((seq === "A" || seq === "Z") && opts.length > 0) {
-            state.selectedIndex = (state.selectedIndex - 1 + opts.length) % opts.length;
-          } else if (seq === "B" && opts.length > 0) {
-            state.selectedIndex = (state.selectedIndex + 1) % opts.length;
+          if ((seq === "A" || seq === "Z") && itemCount > 0) {
+            state.selectedIndex = (state.selectedIndex - 1 + itemCount) % itemCount;
+          } else if (seq === "B" && itemCount > 0) {
+            state.selectedIndex = (state.selectedIndex + 1) % itemCount;
           } else if (seq === "D") {
             if (state.noteCursor > 0) state.noteCursor--;
           } else if (seq === "C") {
@@ -1121,14 +1171,22 @@ export class UnifiedChatTui {
       }
 
       if (ch === "\r" || ch === "\n") {
-        const selectedOption = opts.length > 0 ? opts[state.selectedIndex] : undefined;
         const note = state.noteInput.trim() || undefined;
-        state.resolve({ selectedOption, note });
+        if (isChecklist) {
+          const checklistDecisions = checklistItems.map((item, idx) => ({
+            item,
+            approved: state.checklistApproved[idx] !== false,
+          }));
+          state.resolve({ checklistDecisions, note });
+        } else {
+          const selectedOption = opts.length > 0 ? opts[state.selectedIndex] : undefined;
+          state.resolve({ selectedOption, note });
+        }
         return;
       }
 
-      if (ch === "\t" && opts.length > 0) {
-        state.selectedIndex = (state.selectedIndex + 1) % opts.length;
+      if (ch === "\t" && itemCount > 0) {
+        state.selectedIndex = (state.selectedIndex + 1) % itemCount;
         this.scheduleRender();
         i++;
         continue;
@@ -1186,8 +1244,42 @@ export class UnifiedChatTui {
         continue;
       }
 
+      // Checklist quick keys when note field is still empty:
+      // Space toggles current item, 1-9 toggles item N, + approves all, - rejects all
+      if (isChecklist && state.noteInput.length === 0) {
+        if (ch === " ") {
+          state.checklistApproved[state.selectedIndex] = !state.checklistApproved[state.selectedIndex];
+          this.scheduleRender();
+          i++;
+          continue;
+        }
+        if (ch === "+") {
+          for (let k = 0; k < checklistItems.length; k++) state.checklistApproved[k] = true;
+          this.scheduleRender();
+          i++;
+          continue;
+        }
+        if (ch === "-") {
+          for (let k = 0; k < checklistItems.length; k++) state.checklistApproved[k] = false;
+          this.scheduleRender();
+          i++;
+          continue;
+        }
+        if (ch >= "1" && ch <= "9") {
+          const idx = Number.parseInt(ch, 10) - 1;
+          if (idx >= 0 && idx < checklistItems.length) {
+            state.selectedIndex = idx;
+            state.checklistApproved[idx] = !state.checklistApproved[idx];
+            this.scheduleRender();
+            i++;
+            continue;
+          }
+        }
+      }
+
       // Quick 1..9 option select when note field is still empty
       if (
+        !isChecklist &&
         opts.length > 0 &&
         state.noteInput.length === 0 &&
         ch >= "1" &&
@@ -1882,6 +1974,17 @@ export class UnifiedChatTui {
         );
         return;
 
+      case "yolo": {
+        this.permissionMode = "full";
+        this.session.permissionMode = "full";
+        saveSession(this.session);
+        this.setNotice(
+          'Permission mode set to "full" (--yolo) for this session. Use /perm full to make global default.',
+          4000,
+        );
+        return;
+      }
+
       case "perm":
       case "permission":
       case "permissions": {
@@ -1893,16 +1996,18 @@ export class UnifiedChatTui {
               "",
               "- `read-only` — Read/analyze only (`claude: plan`, `codex: read-only`, `agy: plan`)",
               "- `edit` *(default)* — Auto-approve workspace file writes & edits (`claude: acceptEdits`, `codex: workspace-write`, `agy: accept-edits`)",
-              "- `full` *(alias: `yolo` / `--yolo`)* — Auto-approve file writes **and** shell commands (`cp`, `pdflatex`, `npm test`, etc.) (`claude: bypassPermissions`, `codex: --dangerously-bypass-approvals-and-sandbox`, `agy: --dangerously-skip-permissions`)",
+              "- `full` *(alias: `yolo` / `/yolo` / `--yolo`)* — Auto-approve file writes **and** shell commands (`cp`, `python3`, `uv`, `soffice`, `pdflatex`, `npm test`, etc.) (`claude: bypassPermissions`, `codex: --dangerously-bypass-approvals-and-sandbox`, `agy: --dangerously-skip-permissions`)",
               "",
-              "Switch with `/perm read-only`, `/perm edit`, or `/perm full` (saves to `~/.mcli/config.json`), or add `--yolo` on any single prompt.",
+              "Switch with `/perm read-only`, `/perm edit`, `/perm full` (saves globally to `~/.mcli/config.json`), `/yolo` (full perm for this session), or `/allow Bash(python3:*)` for specific commands.",
             ].join("\n"),
           );
           return;
         }
         if (parsedPerm) {
           this.permissionMode = parsedPerm;
+          this.session.permissionMode = parsedPerm;
           this.config.permissionMode = parsedPerm;
+          saveSession(this.session);
           saveConfig(this.config);
           this.setNotice(
             `Permission mode set to "${parsedPerm}" across all CLIs (saved to ~/.mcli/config.json).`,
@@ -1924,14 +2029,18 @@ export class UnifiedChatTui {
         if (!trimmed || sub === "list" || sub === "show") {
           const sessDirs = this.session.allowedDirs ?? [];
           const cfgDirs = this.config.allowedDirs ?? [];
+          const sessTools = this.session.allowedTools ?? [];
+          const cfgTools = this.config.allowedTools ?? [];
           const lines = [
-            "**Allowed Directories (`--add-dir` across Claude, Codex & Agy):**",
+            "**Allowed Directories (`--add-dir`) & Tool Rules (`--allowedTools`):**",
             "",
             `- **Workspace (cwd):** \`${this.cwd}\``,
-            `- **Session allowed:** ${sessDirs.length > 0 ? sessDirs.map((d) => `\`${d}\``).join(", ") : "*none*"}`,
-            `- **Config default (\`~/.mcli/config.json\`):** ${cfgDirs.length > 0 ? cfgDirs.map((d) => `\`${d}\``).join(", ") : "*none*"}`,
+            `- **Session allowed dirs:** ${sessDirs.length > 0 ? sessDirs.map((d) => `\`${d}\``).join(", ") : "*none*"}`,
+            `- **Config default dirs:** ${cfgDirs.length > 0 ? cfgDirs.map((d) => `\`${d}\``).join(", ") : "*none*"}`,
+            `- **Session allowed tools:** ${sessTools.length > 0 ? sessTools.map((t) => `\`${t}\``).join(", ") : "*none*"}`,
+            `- **Config default tools:** ${cfgTools.length > 0 ? cfgTools.map((t) => `\`${t}\``).join(", ") : "*none*"}`,
             "",
-            "Use `/allow /path/to/dir` to grant access for this session, `/allow remove /path`, `/allow clear`, or `--add-dir /path` per prompt.",
+            "Use `/allow /path/to/dir` or `/allow Bash(python3:*) Bash(unzip:*)`, `/allow remove <dir|tool>`, `/allow clear`, or `/yolo` for full shell access.",
           ];
           this.addSystemMessage(lines.join("\n"));
           return;
@@ -1939,13 +2048,28 @@ export class UnifiedChatTui {
 
         if (sub === "clear") {
           this.session.allowedDirs = [];
+          this.session.allowedTools = [];
           saveSession(this.session);
-          this.setNotice("Cleared all session-allowed external directories.");
+          this.setNotice("Cleared all session-allowed external directories and tool rules.");
           return;
         }
 
         if ((sub === "remove" || sub === "rm" || sub === "del") && parts.length >= 2) {
           const rawTarget = trimmed.replace(/^(?:remove|rm|del)\s+/i, "");
+          if (isToolAllowRule(rawTarget)) {
+            const normTool = normalizeToolRule(rawTarget);
+            const before = (this.session.allowedTools ?? []).length;
+            this.session.allowedTools = (this.session.allowedTools ?? []).filter(
+              (t) => normalizeToolRule(t) !== normTool,
+            );
+            saveSession(this.session);
+            if (this.session.allowedTools.length < before) {
+              this.setNotice(`Removed allowed tool rule: ${normTool}`);
+            } else {
+              this.setNotice(`Tool rule not in session allowlist: ${normTool}`);
+            }
+            return;
+          }
           const norm = normalizeDirPath(rawTarget, this.cwd);
           const before = (this.session.allowedDirs ?? []).length;
           this.session.allowedDirs = (this.session.allowedDirs ?? []).filter(
@@ -1960,11 +2084,21 @@ export class UnifiedChatTui {
           return;
         }
 
-        const rawPath = sub === "add" && parts.length >= 2 ? trimmed.replace(/^add\s+/i, "") : trimmed;
-        const existing = resolveExistingDir(rawPath, this.cwd);
-        const targetDir = existing ?? normalizeDirPath(rawPath, this.cwd);
+        const rawTarget = sub === "add" && parts.length >= 2 ? trimmed.replace(/^add\s+/i, "") : trimmed;
+        const toolTokens = rawTarget
+          .split(/[,\s]+/)
+          .map((t) => normalizeToolRule(t))
+          .filter(Boolean);
+        if (toolTokens.length > 0 && toolTokens.every((t) => isToolAllowRule(t))) {
+          this.grantSessionTools(toolTokens);
+          this.setNotice(`Allowed tool rule(s) for this session: ${toolTokens.join(", ")}`, 4000);
+          return;
+        }
+
+        const existing = resolveExistingDir(rawTarget, this.cwd);
+        const targetDir = existing ?? normalizeDirPath(rawTarget, this.cwd);
         if (!targetDir) {
-          this.setNotice("Usage: /allow [list | <dir> | remove <dir> | clear]");
+          this.setNotice("Usage: /allow [list | <dir> | Bash(cmd:*) | remove <dir|tool> | clear]");
           return;
         }
         this.grantSessionDirs([targetDir]);
@@ -2480,6 +2614,7 @@ export class UnifiedChatTui {
     const historySnapshot = [...this.session.messages];
     const transcriptPath = getSessionTranscriptPath(this.session.id);
     const turnAllowedDirs = this.getEffectiveAllowedDirs(discussionOpts.addDirs ?? []);
+    const turnAllowedTools = this.getEffectiveAllowedTools();
 
     // Resolve pinned + per-turn skills across all CLI skill directories
     const requestedSkillNames = Array.from(
@@ -2562,6 +2697,7 @@ export class UnifiedChatTui {
           transcriptPath,
           skills: activeSkills,
           allowedDirs: turnAllowedDirs,
+          allowedTools: turnAllowedTools,
           cwd: this.cwd,
           config: effectiveConfig,
           rounds: discussionOpts.rounds,
@@ -2692,6 +2828,7 @@ export class UnifiedChatTui {
           target: AgentTarget,
           idx: number,
           allowedDirs: string[],
+          allowedTools: string[],
           permMode: PermissionMode,
           isRetry = false,
           extraPromptSuffix?: string,
@@ -2740,6 +2877,7 @@ export class UnifiedChatTui {
             model: target.model,
             permissionMode: permMode,
             allowedDirs,
+            allowedTools,
             sessionId: this.session.agentSessions[target.agent],
             config: agentConfig,
             signal: controller.signal,
@@ -2767,7 +2905,9 @@ export class UnifiedChatTui {
         };
 
         const results = await Promise.all(
-          targets.map((target, idx) => runSingleTarget(target, idx, turnAllowedDirs, activePerm)),
+          targets.map((target, idx) =>
+            runSingleTarget(target, idx, turnAllowedDirs, turnAllowedTools, activePerm),
+          ),
         );
 
         // Rate-limit wait & retry for any blocked agent in single/parallel mode
@@ -2796,6 +2936,7 @@ export class UnifiedChatTui {
                 results[idx].target,
                 idx,
                 turnAllowedDirs,
+                turnAllowedTools,
                 activePerm,
                 true,
               );
@@ -2803,48 +2944,86 @@ export class UnifiedChatTui {
           }
         }
 
-        // Check for blocked external dir / shell permission requests and offer interactive approval + retry
+        // Check for blocked external dir / tool / shell permission requests and offer interactive approval + retry
         const sessionApprovedDirs = [...turnAllowedDirs];
+        const sessionApprovedTools = [...turnAllowedTools];
         let sessionApprovedPerm: PermissionMode = activePerm;
         for (let idx = 0; idx < results.length; idx++) {
-          if (controller.signal.aborted || results[idx].res.aborted) continue;
-          const detected = detectPermissionRequest({
-            text: results[idx].res.text,
-            error: results[idx].res.error,
-            cwd: this.cwd,
-            alreadyAllowedDirs: turnAllowedDirs,
-            currentPerm: activePerm,
-          });
-          if (!detected) continue;
+          let usedDirs = [...turnAllowedDirs];
+          let usedTools = [...turnAllowedTools];
+          let usedPerm: PermissionMode = activePerm;
 
-          const alreadyCovered =
-            detected.requestedDirs.every((d) => sessionApprovedDirs.includes(d)) &&
-            (!detected.needsFullPerm || sessionApprovedPerm === "full");
-
-          const decision = alreadyCovered
-            ? "session"
-            : await this.requestPermissionApproval({
-                agent: results[idx].target.agent,
-                participantLabel: formatTargetLabel(results[idx].target),
-                request: detected,
-              });
-
-          if (controller.signal.aborted || decision === "decline") continue;
-
-          const retryDirs = Array.from(new Set([...sessionApprovedDirs, ...detected.requestedDirs]));
-          const retryPerm: PermissionMode =
-            decision === "full" || detected.needsFullPerm ? "full" : sessionApprovedPerm;
-
-          if (decision === "session" || decision === "full") {
-            for (const d of detected.requestedDirs) {
-              if (!sessionApprovedDirs.includes(d)) sessionApprovedDirs.push(d);
+          for (let permAttempt = 0; permAttempt < 3; permAttempt++) {
+            if (controller.signal.aborted || results[idx].res.aborted) break;
+            // If the agent paused with a proactive multi-item approval checklist (no hard CLI denial),
+            // let the interactive ✓/✗ checklist UI handle both decisions and permissions together.
+            if (
+              !(results[idx].res.permissionDenials?.length) &&
+              detectUserQuestion(results[idx].res.text)?.mode === "checklist"
+            ) {
+              break;
             }
-            if (decision === "full" || detected.needsFullPerm) {
-              sessionApprovedPerm = "full";
+            const detected = detectPermissionRequest({
+              text: results[idx].res.text,
+              error: results[idx].res.error,
+              permissionDenials: results[idx].res.permissionDenials,
+              cwd: this.cwd,
+              alreadyAllowedDirs: usedDirs,
+              alreadyAllowedTools: usedTools,
+              currentPerm: usedPerm,
+              agent: results[idx].target.agent,
+            });
+            if (!detected) break;
+
+            const alreadyCovered =
+              detected.requestedDirs.every((d) => sessionApprovedDirs.includes(d)) &&
+              detected.requestedTools.every((t) => sessionApprovedTools.includes(t)) &&
+              (!detected.needsFullPerm || sessionApprovedPerm === "full");
+
+            const decision = alreadyCovered
+              ? "session"
+              : await this.requestPermissionApproval({
+                  agent: results[idx].target.agent,
+                  participantLabel: formatTargetLabel(results[idx].target),
+                  request: detected,
+                });
+
+            if (controller.signal.aborted || decision === "decline") break;
+
+            const retryDirs = Array.from(
+              new Set([...usedDirs, ...sessionApprovedDirs, ...detected.requestedDirs]),
+            );
+            const retryTools = Array.from(
+              new Set([...usedTools, ...sessionApprovedTools, ...detected.requestedTools]),
+            );
+            const retryPerm: PermissionMode =
+              decision === "full" || detected.needsFullPerm ? "full" : sessionApprovedPerm;
+
+            if (decision === "session" || decision === "full") {
+              for (const d of detected.requestedDirs) {
+                if (!sessionApprovedDirs.includes(d)) sessionApprovedDirs.push(d);
+              }
+              for (const t of detected.requestedTools) {
+                if (!sessionApprovedTools.includes(t)) sessionApprovedTools.push(t);
+              }
+              if (decision === "full" || detected.needsFullPerm) {
+                sessionApprovedPerm = "full";
+              }
             }
+
+            usedDirs = retryDirs;
+            usedTools = retryTools;
+            usedPerm = retryPerm;
+
+            results[idx] = await runSingleTarget(
+              results[idx].target,
+              idx,
+              retryDirs,
+              retryTools,
+              retryPerm,
+              true,
+            );
           }
-
-          results[idx] = await runSingleTarget(results[idx].target, idx, retryDirs, retryPerm, true);
         }
 
         // Check for clarifying option lists / confirmation questions and let user pick & immediately continue
@@ -2864,11 +3043,35 @@ export class UnifiedChatTui {
           this.addSystemMessage(
             `**User decision → ${formatTargetLabel(results[idx].target)}:** ${summarizeUserDecision(response)}`,
           );
+          const grantedFromChecklist = extractApprovedChecklistPermissions(
+            response,
+            this.cwd,
+            results[idx].target.agent,
+          );
+          if (grantedFromChecklist.allowedDirs.length > 0) {
+            this.grantSessionDirs(grantedFromChecklist.allowedDirs);
+            for (const d of grantedFromChecklist.allowedDirs) {
+              if (!sessionApprovedDirs.includes(d)) sessionApprovedDirs.push(d);
+            }
+          }
+          if (grantedFromChecklist.allowedTools.length > 0) {
+            this.grantSessionTools(grantedFromChecklist.allowedTools);
+            for (const t of grantedFromChecklist.allowedTools) {
+              if (!sessionApprovedTools.includes(t)) sessionApprovedTools.push(t);
+            }
+          }
+          if (grantedFromChecklist.needsFullPerm && sessionApprovedPerm !== "full") {
+            sessionApprovedPerm = "full";
+            this.permissionMode = "full";
+            this.session.permissionMode = "full";
+            saveSession(this.session);
+          }
           const extraSuffix = `Your previous message paused to ask:\n${results[idx].res.text.trim()}\n\n${clarificationBlock}`;
           results[idx] = await runSingleTarget(
             results[idx].target,
             idx,
             sessionApprovedDirs,
+            sessionApprovedTools,
             sessionApprovedPerm,
             true,
             extraSuffix,
@@ -3212,6 +3415,13 @@ export class UnifiedChatTui {
     lines.push(
       frameLine(`${style("Requested:", BOLD, FG.brightWhite)} ${style(request.excerpt, FG.white)}`),
     );
+    if (request.requestedTools.length > 0) {
+      lines.push(
+        frameLine(
+          `${style("Allow tools:", BOLD, FG.brightGreen)} ${style(request.requestedTools.join(", "), FG.brightWhite)}`,
+        ),
+      );
+    }
     if (request.requestedDirs.length > 0) {
       lines.push(
         frameLine(
@@ -3241,11 +3451,22 @@ export class UnifiedChatTui {
 
   private buildUserInputBannerLines(cols: number): string[] {
     if (!this.pendingUserInput) return [];
-    const { participantLabel, roundLabel, question, selectedIndex, noteInput, noteCursor } =
-      this.pendingUserInput;
+    const {
+      participantLabel,
+      roundLabel,
+      question,
+      selectedIndex,
+      checklistApproved,
+      noteInput,
+      noteCursor,
+    } = this.pendingUserInput;
+    const checklistItems = question.checklistItems ?? [];
+    const isChecklist = question.mode === "checklist" && checklistItems.length > 0;
     const boxWidth = Math.max(40, cols - 2);
     const innerWidth = boxWidth - 4;
-    const titlePlain = ` ❓ Decision Needed · ${participantLabel}${roundLabel ? ` [${roundLabel}]` : ""} `;
+    const titlePlain = isChecklist
+      ? ` ❓ Approve / Reject Items · ${participantLabel}${roundLabel ? ` [${roundLabel}]` : ""} `
+      : ` ❓ Decision Needed · ${participantLabel}${roundLabel ? ` [${roundLabel}]` : ""} `;
     const fillLen = Math.max(2, boxWidth - 3 - titlePlain.length);
     const topBorder =
       " " +
@@ -3261,45 +3482,86 @@ export class UnifiedChatTui {
 
     const lines: string[] = [topBorder];
 
-    if (question.options.length > 0) {
-      for (let i = 0; i < question.options.length; i++) {
-        const opt = question.options[i];
+    if (isChecklist) {
+      if (question.questions[0]) {
+        lines.push(frameLine(`${style(question.questions[0] + ":", FG.brightYellow, BOLD)}`));
+      }
+      for (let i = 0; i < checklistItems.length; i++) {
+        const item = checklistItems[i];
         const isSel = i === selectedIndex;
-        const recTag = opt.recommended ? " ★" : "";
-        const rawRow = `${isSel ? "▸" : " "} [${opt.index}] ${opt.label}${recTag} — ${opt.description}`;
+        const isOk = checklistApproved[i] !== false;
+        const markPlain = isOk ? "[✓]" : "[✗]";
+        const labelText = formatChecklistItemLabel(item);
         if (isSel) {
+          const rowText = ` ▸ ${markPlain} ${item.index}. ${labelText} `;
+          const bg = isOk ? BG.cyan : BG.darkGray;
+          const fg = isOk ? FG.black : FG.brightWhite;
           lines.push(
             frameLine(
-              `${BG.cyan}${FG.black}${BOLD}${padRightVisible(truncateVisible(" " + rawRow + " ", innerWidth), innerWidth)}${RESET}`,
+              `${bg}${fg}${BOLD}${padRightVisible(truncateVisible(rowText, innerWidth), innerWidth)}${RESET}`,
             ),
           );
         } else {
-          const recStyled = opt.recommended ? style(" ★", FG.brightYellow, BOLD) : "";
+          const markStyled = isOk
+            ? style("[✓]", FG.brightGreen, BOLD)
+            : style("[✗]", FG.brightRed, BOLD);
+          const catStyled = item.category
+            ? `${style(item.category + ":", isOk ? FG.brightWhite : DIM, BOLD)} `
+            : "";
+          const bodyStyled = style(item.text, isOk ? FG.white : DIM);
           lines.push(
             frameLine(
-              `  ${style(`[${opt.index}]`, FG.brightCyan, BOLD)} ${style(opt.label, FG.brightWhite, BOLD)}${recStyled} ${style("— " + opt.description, DIM)}`,
+              `   ${markStyled} ${style(`${item.index}.`, FG.brightCyan, BOLD)} ${catStyled}${bodyStyled}`,
             ),
           );
         }
       }
-    }
+    } else {
+      if (question.options.length > 0) {
+        for (let i = 0; i < question.options.length; i++) {
+          const opt = question.options[i];
+          const isSel = i === selectedIndex;
+          const recTag = opt.recommended ? " ★" : "";
+          const rawRow = `${isSel ? "▸" : " "} [${opt.index}] ${opt.label}${recTag} — ${opt.description}`;
+          if (isSel) {
+            lines.push(
+              frameLine(
+                `${BG.cyan}${FG.black}${BOLD}${padRightVisible(truncateVisible(" " + rawRow + " ", innerWidth), innerWidth)}${RESET}`,
+              ),
+            );
+          } else {
+            const recStyled = opt.recommended ? style(" ★", FG.brightYellow, BOLD) : "";
+            lines.push(
+              frameLine(
+                `  ${style(`[${opt.index}]`, FG.brightCyan, BOLD)} ${style(opt.label, FG.brightWhite, BOLD)}${recStyled} ${style("— " + opt.description, DIM)}`,
+              ),
+            );
+          }
+        }
+      }
 
-    if (question.questions.length > 0) {
-      for (const q of question.questions.slice(0, 2)) {
-        const wrapped = wrapPlainText(q, Math.max(16, innerWidth - 4)).slice(0, 2);
-        wrapped.forEach((wl, idx) => {
-          const prefix = idx === 0 ? style("Q: ", FG.brightYellow, BOLD) : "   ";
-          lines.push(frameLine(`${prefix}${style(wl, FG.white)}`));
-        });
+      if (question.questions.length > 0) {
+        for (const q of question.questions.slice(0, 2)) {
+          const wrapped = wrapPlainText(q, Math.max(16, innerWidth - 4)).slice(0, 2);
+          wrapped.forEach((wl, idx) => {
+            const prefix = idx === 0 ? style("Q: ", FG.brightYellow, BOLD) : "   ";
+            lines.push(frameLine(`${prefix}${style(wl, FG.white)}`));
+          });
+        }
       }
     }
 
-    const replyLabel = question.options.length > 0 ? "Note / confirm: " : "Reply: ";
+    const replyLabel = isChecklist
+      ? "Note / override: "
+      : question.options.length > 0
+        ? "Note / confirm: "
+        : "Reply: ";
     const availNote = Math.max(12, innerWidth - replyLabel.length - 1);
     let noteDisplay: string;
     if (noteInput.length === 0) {
-      const placeholder =
-        question.options.length > 0
+      const placeholder = isChecklist
+        ? "(optional: type answer/override, or press Enter to send ✓/✗ decisions)"
+        : question.options.length > 0
           ? "(optional: type confirmation/note, or press Enter to send selection)"
           : "(press Enter to confirm & proceed, or type your answer)";
       noteDisplay = `${style("█", FG.brightCyan)}${style(placeholder, DIM)}`;
@@ -3314,8 +3576,9 @@ export class UnifiedChatTui {
     }
     lines.push(frameLine(`${style(replyLabel, FG.brightCyan, BOLD)}${noteDisplay}`));
 
-    const controls =
-      question.options.length > 0
+    const controls = isChecklist
+      ? `${BG.cyan}${FG.black}${BOLD} Space / 1-${Math.min(9, checklistItems.length)} ${RESET}${style(" Toggle ✓/✗", FG.brightCyan)}   ${BG.yellow}${FG.black}${BOLD} + / - ${RESET}${style(" All ✓/✗", FG.yellow)}   ${BG.green}${FG.black}${BOLD} Enter ${RESET}${style(" Confirm & continue", FG.brightGreen)}   ${BG.darkGray}${FG.brightWhite}${BOLD} Esc ${RESET}${style(" Skip", DIM)}`
+      : question.options.length > 0
         ? `${BG.cyan}${FG.black}${BOLD} ↑/↓ or 1-${question.options.length} ${RESET}${style(" Choose", FG.brightCyan)}   ${BG.green}${FG.black}${BOLD} Enter ${RESET}${style(" Send & continue", FG.brightGreen)}   ${BG.darkGray}${FG.brightWhite}${BOLD} Esc ${RESET}${style(" Skip", DIM)}`
         : `${BG.green}${FG.black}${BOLD} Enter ${RESET}${style(" Send & continue", FG.brightGreen)}   ${BG.darkGray}${FG.brightWhite}${BOLD} Esc ${RESET}${style(" Skip", DIM)}`;
     lines.push(frameLine(controls));
@@ -3520,8 +3783,13 @@ export class UnifiedChatTui {
         FG.brightYellow,
       );
     } else if (this.pendingUserInput) {
+      const isChecklist =
+        this.pendingUserInput.question.mode === "checklist" &&
+        (this.pendingUserInput.question.checklistItems?.length ?? 0) > 0;
       hintText = style(
-        " ↑/↓ or 1-N: pick option  •  Type: add confirmation/note  •  Enter: send & continue  •  Esc: skip  •  Wheel/PgUp: scroll",
+        isChecklist
+          ? " ↑/↓: move  •  Space/1-N: toggle ✓/✗  •  +/-: all ✓/✗  •  Type: note  •  Enter: confirm  •  Esc: skip"
+          : " ↑/↓ or 1-N: pick option  •  Type: add confirmation/note  •  Enter: send & continue  •  Esc: skip  •  Wheel/PgUp: scroll",
         FG.brightCyan,
       );
     } else if (this.modelPicker) {

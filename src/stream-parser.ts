@@ -1,4 +1,4 @@
-import type { StreamEvent } from "./types.ts";
+import type { PermissionDenial, StreamEvent } from "./types.ts";
 
 export interface StreamParserState {
   emittedText: string;
@@ -6,6 +6,8 @@ export interface StreamParserState {
   sawDeltaText: boolean;
   sawJsonLine: boolean;
   seenToolKeys: Set<string>;
+  seenDenialKeys: Set<string>;
+  toolById: Map<string, { name: string; detail?: string; command?: string }>;
 }
 
 export function createStreamParserState(): StreamParserState {
@@ -15,6 +17,8 @@ export function createStreamParserState(): StreamParserState {
     sawDeltaText: false,
     sawJsonLine: false,
     seenToolKeys: new Set<string>(),
+    seenDenialKeys: new Set<string>(),
+    toolById: new Map(),
   };
 }
 
@@ -27,6 +31,59 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function extractRawCommand(input: unknown): string | undefined {
+  if (typeof input === "string") return input;
+  const rec = asRecord(input);
+  if (!rec) return undefined;
+  return asString(rec.command) ?? asString(rec.cmd);
+}
+
+function extractRawPath(input: unknown): string | undefined {
+  const rec = asRecord(input);
+  if (!rec) return undefined;
+  return asString(rec.file_path) ?? asString(rec.path);
+}
+
+/**
+ * Derives a Claude-compatible tool allow rule such as `Bash(python3:*)` from a tool name & input.
+ */
+export function deriveToolAllowRule(toolName: string, command?: string): string | undefined {
+  const normalized = toolName.trim();
+  if (!normalized) return undefined;
+  if (/^(?:bash|shell|exec|run_command|terminal)$/i.test(normalized)) {
+    const raw = (command ?? "").trim();
+    if (!raw) return "Bash";
+    // Strip leading env assignments (FOO=bar) and subshell/comment prefixes
+    const firstLine = raw.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#")) ?? raw;
+    const tokens = firstLine
+      .replace(/^[(\s]+/, "")
+      .split(/\s+/)
+      .filter(Boolean);
+    let idx = 0;
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+      idx++;
+    }
+    const bin = tokens[idx]?.replace(/^["']|["';&|]+$/g, "");
+    if (!bin || /^[<>|;&()]/.test(bin)) return "Bash";
+    return `Bash(${bin}:*)`;
+  }
+  return normalized;
+}
+
+const TOOL_RESULT_DENIAL_REGEX =
+  /(?:requested\s+permissions?\s+to\s+use|haven't\s+granted|not\s+granted|permission\s+denied|not\s+permitted|requires?\s+(?:user\s+)?(?:approval|permission)|blocked\s+by\s+(?:the\s+)?sandbox|outside\s+(?:the\s+)?(?:workspace|sandbox|allowed)|auto-?denied|rejected\s+by\s+permission|user\s+denied|approval\s+required)/i;
+
+function pushUniqueDenial(
+  events: StreamEvent[],
+  state: StreamParserState,
+  denial: PermissionDenial,
+): void {
+  const key = `${denial.toolName}:${denial.allowRule ?? ""}:${denial.detail ?? ""}`;
+  if (state.seenDenialKeys.has(key)) return;
+  state.seenDenialKeys.add(key);
+  events.push({ type: "permission_denial", denial });
 }
 
 function summarizeToolInput(input: unknown): string | undefined {
@@ -53,7 +110,11 @@ function pushUniqueTool(
   name: string,
   detail?: string,
   id?: string,
+  command?: string,
 ): void {
+  if (id) {
+    state.toolById.set(id, { name, detail, command });
+  }
   const key = id || `${name}:${detail ?? ""}`;
   if (state.seenToolKeys.has(key)) return;
   state.seenToolKeys.add(key);
@@ -120,9 +181,10 @@ function extractContentBlocks(
       }
     } else if (blockType === "tool_use" || blockType === "tool_call" || blockType === "function_call") {
       const name = asString(block.name) ?? asString(asRecord(block.function)?.name) ?? "tool";
-      const detail = summarizeToolInput(block.input ?? block.arguments ?? asRecord(block.function)?.arguments);
+      const rawInput = block.input ?? block.arguments ?? asRecord(block.function)?.arguments;
+      const detail = summarizeToolInput(rawInput);
       const id = asString(block.id) ?? asString(block.call_id);
-      pushUniqueTool(events, state, name, detail, id);
+      pushUniqueTool(events, state, name, detail, id, extractRawCommand(rawInput));
     }
   }
 }
@@ -312,8 +374,43 @@ export function parseNdjsonLine(
 
   if (type === "tool_use" || type === "tool_call" || type === "tool_start") {
     const name = asString(obj.name) ?? asString(obj.tool) ?? asString(asRecord(obj.tool_call)?.name) ?? "tool";
-    const detail = summarizeToolInput(obj.input ?? obj.arguments ?? asRecord(obj.tool_call)?.arguments);
-    pushUniqueTool(events, state, name, detail, asString(obj.id));
+    const rawInput = obj.input ?? obj.arguments ?? asRecord(obj.tool_call)?.arguments;
+    const detail = summarizeToolInput(rawInput);
+    pushUniqueTool(events, state, name, detail, asString(obj.id), extractRawCommand(rawInput));
+    return events;
+  }
+
+  // 4b. User tool_result error blocks (Claude Code emits permission denial errors here in any chat language)
+  if (type === "user" || asString(obj.role) === "user") {
+    const message = asRecord(obj.message);
+    const content = message?.content ?? obj.content;
+    if (Array.isArray(content)) {
+      for (const item of content) {
+        const block = asRecord(item);
+        if (!block || asString(block.type) !== "tool_result" || block.is_error !== true) continue;
+        const msgText =
+          asString(block.content) ??
+          (Array.isArray(block.content)
+            ? block.content
+                .map((c) => asString(asRecord(c)?.text) ?? "")
+                .filter(Boolean)
+                .join(" ")
+            : "");
+        if (!msgText || !TOOL_RESULT_DENIAL_REGEX.test(msgText)) continue;
+        const toolUseId = asString(block.tool_use_id);
+        const prev = toolUseId ? state.toolById.get(toolUseId) : undefined;
+        const toolName =
+          prev?.name ??
+          msgText.match(/permissions?\s+to\s+use\s+([A-Za-z0-9_.-]+)/i)?.[1] ??
+          "Bash";
+        pushUniqueDenial(events, state, {
+          toolName,
+          detail: prev?.detail,
+          allowRule: deriveToolAllowRule(toolName, prev?.command),
+          message: truncateInline(msgText, 140),
+        });
+      }
+    }
     return events;
   }
 
@@ -341,6 +438,7 @@ export function parseNdjsonLine(
             name,
             summarizeToolInput(fn?.arguments ?? rec?.arguments),
             asString(rec?.id),
+            extractRawCommand(fn?.arguments ?? rec?.arguments),
           );
         }
       }
@@ -350,6 +448,26 @@ export function parseNdjsonLine(
 
   // 6. Final result object (Claude / Agy / Kimi)
   if (type === "result" || type === "final" || type === "done") {
+    // Claude Code structured permission_denials array (language-independent)
+    const denials = obj.permission_denials;
+    if (Array.isArray(denials)) {
+      for (const rawDenial of denials) {
+        const rec = asRecord(rawDenial);
+        if (!rec) continue;
+        const toolName = asString(rec.tool_name) ?? asString(rec.tool) ?? asString(rec.name) ?? "tool";
+        const toolInput = rec.tool_input ?? rec.input;
+        const cmd = extractRawCommand(toolInput);
+        const filePath = extractRawPath(toolInput);
+        const detail = filePath ?? summarizeToolInput(toolInput);
+        pushUniqueDenial(events, state, {
+          toolName,
+          detail,
+          allowRule: deriveToolAllowRule(toolName, cmd),
+          message: asString(rec.message) ?? (detail ? `${toolName}(${truncateInline(detail, 80)}) denied` : `${toolName} denied`),
+        });
+      }
+    }
+
     const isError = obj.is_error === true;
     const resultText = asString(obj.result) ?? asString(obj.text) ?? asString(obj.output);
     if (isError) {
