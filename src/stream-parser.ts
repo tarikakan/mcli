@@ -9,6 +9,7 @@ export interface StreamParserState {
   seenDenialKeys: Set<string>;
   toolById: Map<string, { name: string; detail?: string; command?: string }>;
   lastAgyTextStepIndex?: number;
+  lastAgyStepError?: string;
 }
 
 export function createStreamParserState(): StreamParserState {
@@ -276,6 +277,9 @@ export function parseNdjsonLine(
     const stepState = asString(stepRec.state)?.toUpperCase() ?? "";
     const stepIndex = typeof stepRec.step_index === "number" ? stepRec.step_index : undefined;
 
+    const stepErr =
+      asString(stepRec.error) ?? asString(asRecord(stepRec.error)?.message);
+
     if (stepType === "tool") {
       const toolInfo = asRecord(stepRec.tool_info);
       const toolName = asString(stepRec.tool_name) ?? asString(toolInfo?.name) ?? "tool";
@@ -283,6 +287,14 @@ export function parseNdjsonLine(
       const detail = summarizeToolInput(rawParams);
       const toolId = stepIndex !== undefined ? `agy-step-${stepIndex}` : undefined;
       pushUniqueTool(events, state, toolName, detail, toolId, extractRawCommand(rawParams));
+      if (stepErr && TOOL_RESULT_DENIAL_REGEX.test(stepErr)) {
+        pushUniqueDenial(events, state, {
+          toolName,
+          detail,
+          allowRule: deriveToolAllowRule(toolName, extractRawCommand(rawParams)),
+          message: truncateInline(stepErr, 140),
+        });
+      }
     }
 
     const thinkingDelta =
@@ -296,6 +308,7 @@ export function parseNdjsonLine(
 
     const textDelta = asString(stepRec.text_delta) ?? asString(stepRec.delta);
     if (textDelta) {
+      state.lastAgyStepError = undefined;
       if (
         stepIndex !== undefined &&
         state.lastAgyTextStepIndex !== undefined &&
@@ -312,14 +325,17 @@ export function parseNdjsonLine(
     } else if (stepType === "agent_response") {
       const fullText = asString(stepRec.response) ?? asString(stepRec.text);
       if (fullText) {
+        state.lastAgyStepError = undefined;
         pushDeltaOrRemainder(events, state, fullText, true);
       }
     }
 
-    const stepErr =
-      asString(stepRec.error) ?? asString(asRecord(stepRec.error)?.message);
-    if (stepErr || stepState === "ERROR" || stepState === "FAILED") {
-      events.push({ type: "error", text: stepErr || "Agy step failed" });
+    // Never emit a fatal turn error on an intermediate tool/step failure:
+    // Agy routinely recovers from a failed tool call (e.g. missing file or non-zero command)
+    // and completes the turn with event:"result" status:"SUCCESS".
+    // Remember non-tool step errors only as a fallback if the final result itself fails.
+    if (stepType !== "tool" && (stepErr || stepState === "ERROR" || stepState === "FAILED")) {
+      state.lastAgyStepError = stepErr || "Agy step failed";
     }
     return events;
   }
@@ -573,9 +589,17 @@ export function parseNdjsonLine(
       asString(obj.error) ??
       asString(asRecord(obj.error)?.message);
     if (isError) {
-      events.push({ type: "error", text: resultError || resultText || "Agent returned an error" });
+      events.push({
+        type: "error",
+        text: resultError || resultText || state.lastAgyStepError || "Agent returned an error",
+      });
     } else if (resultText && !state.emittedText) {
+      state.lastAgyStepError = undefined;
       pushDeltaOrRemainder(events, state, resultText, true);
+    } else if (resultStatus === "SUCCESS") {
+      state.lastAgyStepError = undefined;
+    } else if (!state.emittedText && state.lastAgyStepError) {
+      events.push({ type: "error", text: state.lastAgyStepError });
     }
     events.push({ type: "done" });
     return events;

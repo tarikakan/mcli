@@ -258,6 +258,51 @@ describe("parseNdjsonLine", () => {
       "agy",
     );
     assert.ok(eErr.some((e) => e.type === "error" && e.text === "Quota exceeded"));
+
+    // Intermediate tool step with state: "ERROR" that recovers to SUCCESS must NOT emit a fatal turn error
+    const stateRecovered = createStreamParserState();
+    const eFailedTool = parseNdjsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-3",
+          step_index: 2,
+          state: "ERROR",
+          step_type: "tool",
+          tool_name: "view_file",
+          tool_info: { name: "view_file", parameters: { Path: "/tmp/missing.txt" } },
+        },
+      }),
+      stateRecovered,
+      "agy",
+    );
+    assert.equal(eFailedTool.some((e) => e.type === "error"), false, "intermediate tool ERROR must not fail the turn");
+
+    const eRecovDelta = parseNdjsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-3",
+          step_index: 3,
+          state: "DONE",
+          step_type: "agent_response",
+          text_delta: "Recovered cleanly.",
+        },
+      }),
+      stateRecovered,
+      "agy",
+    );
+    const eRecovResult = parseNdjsonLine(
+      JSON.stringify({
+        event: "result",
+        result: { conversation_id: "agy-conv-3", status: "SUCCESS", response: "Recovered cleanly." },
+      }),
+      stateRecovered,
+      "agy",
+    );
+    assert.ok(eRecovDelta.some((e) => e.type === "text" && e.text === "Recovered cleanly."));
+    assert.equal(eRecovResult.some((e) => e.type === "error"), false);
+    assert.equal(stateRecovered.emittedText, "Recovered cleanly.");
   });
 });
 
