@@ -8,6 +8,7 @@ export interface StreamParserState {
   seenToolKeys: Set<string>;
   seenDenialKeys: Set<string>;
   toolById: Map<string, { name: string; detail?: string; command?: string }>;
+  lastAgyTextStepIndex?: number;
 }
 
 export function createStreamParserState(): StreamParserState {
@@ -37,13 +38,20 @@ function extractRawCommand(input: unknown): string | undefined {
   if (typeof input === "string") return input;
   const rec = asRecord(input);
   if (!rec) return undefined;
-  return asString(rec.command) ?? asString(rec.cmd);
+  return asString(rec.command) ?? asString(rec.cmd) ?? asString(rec.CommandLine);
 }
 
 function extractRawPath(input: unknown): string | undefined {
   const rec = asRecord(input);
   if (!rec) return undefined;
-  return asString(rec.file_path) ?? asString(rec.path);
+  return (
+    asString(rec.file_path) ??
+    asString(rec.path) ??
+    asString(rec.Path) ??
+    asString(rec.TargetFile) ??
+    asString(rec.DirectoryPath) ??
+    asString(rec.SearchPath)
+  );
 }
 
 /**
@@ -91,7 +99,25 @@ function summarizeToolInput(input: unknown): string | undefined {
   if (typeof input === "string") return truncateInline(input, 80);
   const rec = asRecord(input);
   if (!rec) return undefined;
-  for (const key of ["command", "cmd", "file_path", "path", "pattern", "query", "url", "description"]) {
+  for (const key of [
+    "command",
+    "cmd",
+    "CommandLine",
+    "file_path",
+    "path",
+    "Path",
+    "TargetFile",
+    "DirectoryPath",
+    "SearchPath",
+    "pattern",
+    "query",
+    "Query",
+    "url",
+    "Url",
+    "description",
+    "Description",
+    "toolSummary",
+  ]) {
     const val = asString(rec[key]);
     if (val) return truncateInline(val, 80);
   }
@@ -228,16 +254,75 @@ export function parseNdjsonLine(
   const events: StreamEvent[] = [];
 
   // Capture session / conversation / thread IDs if present
+  const stepRec = asRecord(obj.step_update);
+  const resultObjRec = asRecord(obj.result);
   const sessionId =
     asString(obj.session_id) ??
     asString(obj.conversation_id) ??
     asString(obj.thread_id) ??
-    asString(asRecord(obj.session)?.id);
+    asString(asRecord(obj.session)?.id) ??
+    asString(stepRec?.conversation_id) ??
+    asString(resultObjRec?.conversation_id) ??
+    asString(resultObjRec?.session_id);
   if (sessionId) {
     events.push({ type: "session", sessionId });
   }
 
   const type = asString(obj.type) ?? asString(obj.event) ?? "";
+
+  // 0. Agy (Antigravity CLI) stream-json `step_update` events
+  if (type === "step_update" && stepRec) {
+    const stepType = asString(stepRec.step_type) ?? "";
+    const stepState = asString(stepRec.state)?.toUpperCase() ?? "";
+    const stepIndex = typeof stepRec.step_index === "number" ? stepRec.step_index : undefined;
+
+    if (stepType === "tool") {
+      const toolInfo = asRecord(stepRec.tool_info);
+      const toolName = asString(stepRec.tool_name) ?? asString(toolInfo?.name) ?? "tool";
+      const rawParams = toolInfo?.parameters ?? toolInfo?.input ?? toolInfo?.arguments;
+      const detail = summarizeToolInput(rawParams);
+      const toolId = stepIndex !== undefined ? `agy-step-${stepIndex}` : undefined;
+      pushUniqueTool(events, state, toolName, detail, toolId, extractRawCommand(rawParams));
+    }
+
+    const thinkingDelta =
+      asString(stepRec.thinking_delta) ??
+      asString(stepRec.thought_delta) ??
+      asString(stepRec.reasoning_delta);
+    if (thinkingDelta) {
+      state.emittedReasoning += thinkingDelta;
+      events.push({ type: "reasoning", text: thinkingDelta });
+    }
+
+    const textDelta = asString(stepRec.text_delta) ?? asString(stepRec.delta);
+    if (textDelta) {
+      if (
+        stepIndex !== undefined &&
+        state.lastAgyTextStepIndex !== undefined &&
+        stepIndex !== state.lastAgyTextStepIndex &&
+        state.emittedText.length > 0 &&
+        !state.emittedText.endsWith("\n")
+      ) {
+        pushDeltaOrRemainder(events, state, "\n", false);
+      }
+      if (stepIndex !== undefined) {
+        state.lastAgyTextStepIndex = stepIndex;
+      }
+      pushDeltaOrRemainder(events, state, textDelta, false);
+    } else if (stepType === "agent_response") {
+      const fullText = asString(stepRec.response) ?? asString(stepRec.text);
+      if (fullText) {
+        pushDeltaOrRemainder(events, state, fullText, true);
+      }
+    }
+
+    const stepErr =
+      asString(stepRec.error) ?? asString(asRecord(stepRec.error)?.message);
+    if (stepErr || stepState === "ERROR" || stepState === "FAILED") {
+      events.push({ type: "error", text: stepErr || "Agy step failed" });
+    }
+    return events;
+  }
 
   // 1. Claude / Agy stream_event wrapper (Anthropic Messages stream format)
   if (type === "stream_event") {
@@ -468,10 +553,27 @@ export function parseNdjsonLine(
       }
     }
 
-    const isError = obj.is_error === true;
-    const resultText = asString(obj.result) ?? asString(obj.text) ?? asString(obj.output);
+    const resultStatus = asString(resultObjRec?.status)?.toUpperCase();
+    const isError =
+      obj.is_error === true ||
+      resultObjRec?.is_error === true ||
+      resultStatus === "ERROR" ||
+      resultStatus === "FAILED";
+    const resultText =
+      asString(obj.result) ??
+      asString(resultObjRec?.response) ??
+      asString(resultObjRec?.text) ??
+      asString(resultObjRec?.output) ??
+      asString(obj.response) ??
+      asString(obj.text) ??
+      asString(obj.output);
+    const resultError =
+      asString(resultObjRec?.error) ??
+      asString(asRecord(resultObjRec?.error)?.message) ??
+      asString(obj.error) ??
+      asString(asRecord(obj.error)?.message);
     if (isError) {
-      events.push({ type: "error", text: resultText || asString(obj.error) || "Agent returned an error" });
+      events.push({ type: "error", text: resultError || resultText || "Agent returned an error" });
     } else if (resultText && !state.emittedText) {
       pushDeltaOrRemainder(events, state, resultText, true);
     }

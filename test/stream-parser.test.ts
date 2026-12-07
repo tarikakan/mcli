@@ -139,6 +139,126 @@ describe("parseNdjsonLine", () => {
     assert.ok(denials.some((d) => d.allowRule === "Bash(unzip:*)"));
     assert.ok(denials.some((d) => d.toolName === "Read" && d.detail === "/Volumes/Data/r.docx"));
   });
+
+  it("parses Agy stream-json init, step_update tool & text_delta, and nested result without duplicating text", () => {
+    const state = createStreamParserState();
+
+    const eInit = parseNdjsonLine(
+      JSON.stringify({
+        event: "init",
+        conversation_id: "agy-conv-1",
+        init: { cwd: "/tmp/proj", permission_mode: "accept-edits" },
+      }),
+      state,
+      "agy",
+    );
+    assert.ok(eInit.some((e) => e.type === "session" && e.sessionId === "agy-conv-1"));
+
+    const eToolStart = parseNdjsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-1",
+          step_index: 2,
+          state: "ACTIVE",
+          step_type: "tool",
+          tool_name: "view_file",
+          tool_info: { name: "view_file", parameters: { Path: "/tmp/proj/report.docx" } },
+        },
+      }),
+      state,
+      "agy",
+    );
+    const eToolDone = parseNdjsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-1",
+          step_index: 2,
+          state: "DONE",
+          step_type: "tool",
+          tool_name: "view_file",
+          tool_info: { name: "view_file", parameters: { Path: "/tmp/proj/report.docx" } },
+        },
+      }),
+      state,
+      "agy",
+    );
+    assert.ok(eToolStart.some((e) => e.type === "tool" && e.toolName === "view_file" && e.toolDetail === "/tmp/proj/report.docx"));
+    assert.equal(eToolDone.some((e) => e.type === "tool"), false, "DONE for same step_index should not duplicate tool");
+
+    const eDelta1 = parseNdjsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-1",
+          step_index: 3,
+          state: "ACTIVE",
+          step_type: "agent_response",
+          text_delta: "Hayır, ",
+        },
+      }),
+      state,
+      "agy",
+    );
+    const eDelta2 = parseNdjsonLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-1",
+          step_index: 3,
+          state: "DONE",
+          step_type: "agent_response",
+          text_delta: "filigran yok.\n",
+        },
+      }),
+      state,
+      "agy",
+    );
+    const eResult = parseNdjsonLine(
+      JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "agy-conv-1",
+          status: "SUCCESS",
+          response: "Hayır, filigran yok.\n",
+        },
+      }),
+      state,
+      "agy",
+    );
+
+    assert.ok(eDelta1.some((e) => e.type === "text" && e.text === "Hayır, "));
+    assert.ok(eDelta2.some((e) => e.type === "text" && e.text === "filigran yok.\n"));
+    assert.equal(state.emittedText, "Hayır, filigran yok.\n");
+    assert.equal(eResult.some((e) => e.type === "text"), false, "result.response should not duplicate streamed text");
+    assert.ok(eResult.some((e) => e.type === "done"));
+
+    // Fallback when Agy emits only result.response without prior text_delta
+    const stateNoDelta = createStreamParserState();
+    const eFallback = parseNdjsonLine(
+      JSON.stringify({
+        event: "result",
+        result: { conversation_id: "agy-conv-2", status: "SUCCESS", response: "Direct result answer" },
+      }),
+      stateNoDelta,
+      "agy",
+    );
+    assert.ok(eFallback.some((e) => e.type === "text" && e.text === "Direct result answer"));
+    assert.equal(stateNoDelta.emittedText, "Direct result answer");
+
+    // Error status inside nested result object
+    const stateErr = createStreamParserState();
+    const eErr = parseNdjsonLine(
+      JSON.stringify({
+        event: "result",
+        result: { status: "ERROR", error: "Quota exceeded" },
+      }),
+      stateErr,
+      "agy",
+    );
+    assert.ok(eErr.some((e) => e.type === "error" && e.text === "Quota exceeded"));
+  });
 });
 
 describe("parseOpenAiSseLine", () => {
