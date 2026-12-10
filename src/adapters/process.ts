@@ -201,6 +201,31 @@ export async function runCliProcess(opts: SpawnCliOptions): Promise<AgentRunResu
             : `Process exited with code ${code}`;
         errorMessage = reason;
         emit({ type: "error", text: reason });
+      } else if (!aborted && !errorMessage && !state.emittedText.trim()) {
+        const diagnosticLines = trimmedStderr
+          ? trimmedStderr
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .filter((l) => !/^[IW]\d{4}\s+\d{2}:\d{2}:\d{2}/.test(l))
+          : [];
+        const diagnosticText = diagnosticLines.slice(-6).join("\n");
+        if (permissionDenials.length > 0) {
+          const summary = permissionDenials
+            .map((d) => d.message || (d.detail ? `${d.toolName}(${d.detail})` : d.toolName))
+            .slice(0, 3)
+            .join("; ");
+          errorMessage = diagnosticText || `No output produced — permission denied (${summary})`;
+          emit({ type: "error", text: errorMessage });
+        } else if (
+          diagnosticText &&
+          /(?:no\s+output\s+produced|auto-?denied|permission|denied|error|failed|quota|rate\s*limit)/i.test(
+            diagnosticText,
+          )
+        ) {
+          errorMessage = diagnosticText;
+          emit({ type: "error", text: errorMessage });
+        }
       }
 
       emit({ type: "done" });

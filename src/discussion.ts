@@ -121,7 +121,12 @@ function buildTranscriptBlock(entries: DiscussionParticipantOutput[], maxChars =
   let remaining = maxChars;
 
   for (const entry of entries) {
-    const body = entry.result.text.trim();
+    const trimmed = entry.result.text.trim();
+    const body =
+      trimmed ||
+      (entry.result.error
+        ? `_(No text response produced — error: ${entry.result.error.replace(/\s+/g, " ").trim().slice(0, 240)})_`
+        : "");
     if (!body) continue;
     const block = `### ${entry.label} [${entry.roundLabel}]\n${body}`;
     if (block.length > remaining) {

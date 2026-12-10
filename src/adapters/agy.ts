@@ -61,7 +61,7 @@ export const agyAdapter: AgentAdapter = {
         if (opts.permissionMode === "read-only") {
           args.push("--mode", "plan");
         } else if (opts.permissionMode === "edit") {
-          args.push("--mode", "accept-edits");
+          args.push("--mode", "auto");
         } else if (opts.permissionMode === "full") {
           args.push("--dangerously-skip-permissions");
         }
