@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { parseCliArgs, parseInlineInput } from "../src/cli-args.ts";
 import {
   discoverModelsForAgent,
   getModelsForAgent,
+  parseClaudeModelCatalog,
+  parseClaudeStateModels,
   parseCliModelsOutput,
   parseCodexModelsCache,
   parseKimiTomlModels,
@@ -13,6 +18,7 @@ import {
 describe("models & aliases", () => {
   it("resolves short aliases for claude, codex, deepseek, kimi", () => {
     assert.equal(resolveModelAlias("claude", "o"), "opus");
+    assert.equal(resolveModelAlias("claude", "f"), "fable");
     assert.equal(resolveModelAlias("deepseek", "reasoner"), "deepseek-reasoner");
     assert.equal(resolveModelAlias("deepseek", "r1"), "deepseek-reasoner");
     assert.equal(resolveModelAlias("codex", "5.3"), "gpt-5.3-codex");
@@ -123,6 +129,197 @@ model = "kimi-for-coding"
       assert.ok(models.some((m) => m.id === "deepseek-v4-preview" && m.source === "discovered"));
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("parses Claude account & published model-catalog caches and state caches", () => {
+    const accountCatalog = parseClaudeModelCatalog({
+      version: 2,
+      fetchedAt: 2000,
+      catalog: {
+        surface: "cc",
+        config: {
+          id: "cc",
+          models: [
+            {
+              id: "claude-opus-4-6",
+              name: "Opus 4.6",
+              section: "overflow",
+              runtime: { max_input_tokens: 1000000 },
+            },
+            {
+              id: "claude-fable-5-2",
+              name: "Fable 5.2",
+              description: "For your toughest challenges",
+              section: "main",
+              runtime: { max_input_tokens: 1000000 },
+            },
+            {
+              id: "claude-haiku-4-5-20251001",
+              name: "Haiku 4.5",
+              section: "overflow",
+              runtime: { max_input_tokens: 200000 },
+            },
+          ],
+        },
+      },
+    });
+    assert.deepEqual(
+      accountCatalog.map((m) => m.id),
+      ["claude-fable-5-2", "claude-opus-4-6", "claude-haiku-4-5-20251001"],
+    );
+    assert.match(accountCatalog[0].note ?? "", /Fable 5\.2.*1M ctx/);
+    assert.match(accountCatalog[2].note ?? "", /200k ctx/);
+
+    const published = parseClaudeModelCatalog({
+      document: {
+        surfaces: {
+          cc: {
+            model_selector_config: [
+              {
+                id: "cc",
+                models: [
+                  { id: "claude-opus-5-5", name: "Opus 5.5", section: "main" },
+                  { id: "claude-sonnet-5-5", name: "Sonnet 5.5", section: "main" },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    });
+    assert.deepEqual(
+      published.map((m) => m.id),
+      ["claude-opus-5-5", "claude-sonnet-5-5"],
+    );
+
+    const stateOnly = parseClaudeStateModels({
+      orgModelDefaultCache: "claude-opus-5-5",
+      additionalModelOptionsCache: [{ value: "claude-custom-1", label: "Custom 1" }],
+      modelAccessCache: ["claude-beta-2"],
+      additionalModelCostsCache: { "claude-legacy-4": { inputTokens: 5 } },
+    });
+    assert.deepEqual(
+      stateOnly.map((m) => m.id),
+      ["claude-opus-5-5", "claude-custom-1", "claude-beta-2"],
+    );
+
+    const stateWithCosts = parseClaudeStateModels(
+      {
+        additionalModelCostsCache: { "claude-legacy-4": { inputTokens: 5 } },
+      },
+      { includeCostsCache: true },
+    );
+    assert.deepEqual(
+      stateWithCosts.map((m) => m.id),
+      ["claude-legacy-4"],
+    );
+  });
+
+  it("discovers Claude models from CLAUDE_CONFIG_DIR catalog cache, settings, and Anthropic API", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcli-claude-models-"));
+    const catalogDir = path.join(tmpDir, "cache", "model-catalog");
+    fs.mkdirSync(catalogDir, { recursive: true });
+
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, "settings.json"),
+        JSON.stringify({
+          model: "opus[1m]",
+          env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-haiku-5-5" },
+        }),
+      );
+      // Older account catalog
+      fs.writeFileSync(
+        path.join(catalogDir, "old-account-cc.json"),
+        JSON.stringify({
+          fetchedAt: 1000,
+          catalog: { config: { models: [{ id: "claude-stale-old", section: "main" }] } },
+        }),
+      );
+      // Newer account catalog (should win over older account catalog & published catalog)
+      fs.writeFileSync(
+        path.join(catalogDir, "new-account-cc.json"),
+        JSON.stringify({
+          fetchedAt: 5000,
+          catalog: {
+            config: {
+              models: [
+                { id: "claude-opus-5-5", name: "Opus 5.5", section: "main", runtime: { max_input_tokens: 1000000 } },
+                { id: "claude-fable-5-2", name: "Fable 5.2", section: "main", runtime: { max_input_tokens: 1000000 } },
+                { id: "claude-sonnet-4-6", name: "Sonnet 4.6", section: "overflow" },
+              ],
+            },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(catalogDir, "published-abc.json"),
+        JSON.stringify({
+          fetchedAt: 2000,
+          document: {
+            surfaces: {
+              cc: {
+                model_selector_config: [{ models: [{ id: "claude-published-only" }] }],
+              },
+            },
+          },
+        }),
+      );
+
+      const discovered = await discoverModelsForAgent(
+        "claude",
+        { env: { CLAUDE_CONFIG_DIR: tmpDir } },
+        true,
+      );
+      const ids = discovered.map((m) => m.id);
+      assert.ok(ids.includes("opus[1m]"));
+      assert.ok(ids.includes("claude-opus-5-5"));
+      assert.ok(ids.includes("claude-fable-5-2"));
+      assert.ok(ids.includes("claude-sonnet-4-6"));
+      assert.ok(ids.includes("claude-haiku-5-5"));
+      assert.ok(ids.includes("fable"));
+      assert.ok(!ids.includes("claude-stale-old"));
+      assert.ok(!ids.includes("claude-published-only"));
+
+      // When account catalogs are removed, falls back to published-*.json
+      fs.unlinkSync(path.join(catalogDir, "old-account-cc.json"));
+      fs.unlinkSync(path.join(catalogDir, "new-account-cc.json"));
+      const fromPublished = await discoverModelsForAgent(
+        "claude",
+        { env: { CLAUDE_CONFIG_DIR: tmpDir } },
+        true,
+      );
+      assert.ok(fromPublished.some((m) => m.id === "claude-published-only" && m.source === "discovered"));
+
+      // Live Anthropic API discovery when apiKey is configured
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            data: [{ id: "claude-api-live-model", display_name: "Claude API Live" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as typeof fetch;
+      try {
+        const withApi = await discoverModelsForAgent(
+          "claude",
+          { apiKey: "sk-ant-test", env: { CLAUDE_CONFIG_DIR: tmpDir } },
+          true,
+        );
+        assert.ok(
+          withApi.some(
+            (m) =>
+              m.id === "claude-api-live-model" &&
+              m.source === "discovered" &&
+              (m.note ?? "").includes("Anthropic API"),
+          ),
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -875,6 +875,33 @@ export class UnifiedChatTui {
       return;
     }
 
+    if (chunk === "\x1b[5~") {
+      // PageUp
+      this.modelPicker.selectedIndex = Math.max(0, this.modelPicker.selectedIndex - 8);
+      this.scheduleRender();
+      return;
+    }
+
+    if (chunk === "\x1b[6~") {
+      // PageDown
+      const len = this.modelPicker.items.length;
+      this.modelPicker.selectedIndex = Math.min(len - 1, this.modelPicker.selectedIndex + 8);
+      this.scheduleRender();
+      return;
+    }
+
+    if (chunk === "\x1b[H" || chunk === "\x1b[1~") {
+      this.modelPicker.selectedIndex = 0;
+      this.scheduleRender();
+      return;
+    }
+
+    if (chunk === "\x1b[F" || chunk === "\x1b[4~") {
+      this.modelPicker.selectedIndex = Math.max(0, this.modelPicker.items.length - 1);
+      this.scheduleRender();
+      return;
+    }
+
     if (chunk === "\r" || chunk === "\n") {
       this.applyModelPickerSelection(false);
       return;
@@ -3327,7 +3354,7 @@ export class UnifiedChatTui {
     return lines;
   }
 
-  private buildModelPickerLines(cols: number): string[] {
+  private buildModelPickerLines(cols: number, viewportHeight: number): string[] {
     if (!this.modelPicker) return [];
     const { agent, items, selectedIndex } = this.modelPicker;
     const activeModel = this.modelOverrides[agent] ?? this.config.agents[agent]?.model;
@@ -3338,20 +3365,75 @@ export class UnifiedChatTui {
         : style(`--${id}`, DIM, agentFg(id)),
     ).join("  ");
 
-    const lines: string[] = [
+    const countBadge = items.length > 0 ? style(`  ${selectedIndex + 1}/${items.length}`, DIM) : "";
+    const headerLines: string[] = [
       "",
-      `  ${style("Model Picker", BOLD, FG.brightWhite)}  ${style("(Tab / ← → switch agent)", DIM)}`,
+      `  ${style("Model Picker", BOLD, FG.brightWhite)}${countBadge}  ${style("(Tab / ← → switch agent)", DIM)}`,
       `  ${tabs}`,
       "  " + style("─".repeat(Math.max(10, Math.min(cols - 4, 76))), DIM, FG.gray),
       "",
     ];
 
-    items.forEach((item, idx) => {
+    const footerLines: string[] = [
+      "",
+      "  " +
+        style(
+          "Enter: use for session  •  S: save as default in ~/.mcli/config.json  •  Esc: close",
+          DIM,
+          FG.cyan,
+        ),
+      "  " +
+        style(
+          "Tip: You can also type `/model <any-custom-name>` or inline `--claude:opus <prompt>`.",
+          DIM,
+        ),
+      "",
+    ];
+
+    const labelWidth = Math.min(
+      34,
+      Math.max(24, ...items.map((it) => it.label.length + 2)),
+    );
+
+    const availableListRows = Math.max(1, viewportHeight - headerLines.length - footerLines.length);
+    let winStart = 0;
+    let winEnd = items.length;
+    let showAbove = false;
+    let showBelow = false;
+
+    if (items.length > availableListRows) {
+      // Reserve rows for scroll indicators when needed so selectedIndex always stays visible
+      let maxVisible = availableListRows;
+      winStart = Math.max(0, Math.min(selectedIndex - Math.floor(maxVisible / 2), items.length - maxVisible));
+      winEnd = Math.min(items.length, winStart + maxVisible);
+
+      for (let pass = 0; pass < 2; pass++) {
+        showAbove = winStart > 0;
+        showBelow = winEnd < items.length;
+        maxVisible = Math.max(1, availableListRows - (showAbove ? 1 : 0) - (showBelow ? 1 : 0));
+        winStart = Math.max(
+          0,
+          Math.min(selectedIndex - Math.floor(maxVisible / 2), items.length - maxVisible),
+        );
+        winEnd = Math.min(items.length, winStart + maxVisible);
+      }
+      showAbove = winStart > 0;
+      showBelow = winEnd < items.length;
+    }
+
+    const lines: string[] = [...headerLines];
+
+    if (showAbove) {
+      lines.push("  " + style(`  ↑ ${winStart} more above`, DIM, FG.gray));
+    }
+
+    for (let idx = winStart; idx < winEnd; idx++) {
+      const item = items[idx];
       const isCursor = idx === selectedIndex;
       const isCurrent = item.id === activeModel;
       const mark = isCurrent ? "●" : "○";
       const note = item.note ? `  ${item.note}` : "";
-      const rowText = ` ${isCursor ? "▸" : " "} ${mark} ${item.label.padEnd(24)}${note}`;
+      const rowText = ` ${isCursor ? "▸" : " "} ${mark} ${item.label.padEnd(labelWidth)}${note}`;
       if (isCursor) {
         lines.push(
           "  " +
@@ -3365,30 +3447,18 @@ export class UnifiedChatTui {
         lines.push(
           "  " +
             truncateVisible(
-              `   ${markStyled} ${style(item.label.padEnd(24), FG.brightWhite)}${style(note, DIM)}`,
+              `   ${markStyled} ${style(item.label.padEnd(labelWidth), FG.brightWhite)}${style(note, DIM)}`,
               cols - 4,
             ),
         );
       }
-    });
+    }
 
-    lines.push("");
-    lines.push(
-      "  " +
-        style(
-          "Enter: use for session  •  S: save as default in ~/.mcli/config.json  •  Esc: close",
-          DIM,
-          FG.cyan,
-        ),
-    );
-    lines.push(
-      "  " +
-        style(
-          "Tip: You can also type `/model <any-custom-name>` or inline `--claude:opus <prompt>`.",
-          DIM,
-        ),
-    );
-    lines.push("");
+    if (showBelow) {
+      lines.push("  " + style(`  ↓ ${items.length - winEnd} more below`, DIM, FG.gray));
+    }
+
+    lines.push(...footerLines);
     return lines;
   }
 
@@ -3681,7 +3751,7 @@ export class UnifiedChatTui {
     this.lastViewportHeight = viewportHeight;
 
     const contentLines = this.modelPicker
-      ? this.buildModelPickerLines(cols)
+      ? this.buildModelPickerLines(cols, viewportHeight)
       : this.buildConversationLines(cols);
     this.lastTotalLines = contentLines.length;
     this.lastPlainLines = contentLines.map((l) => stripAnsi(truncateVisible(l, cols)));
