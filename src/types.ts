@@ -79,6 +79,8 @@ export interface AgentConfig {
 
 export type PermissionMode = "read-only" | "edit" | "full";
 
+export type ExecutionMode = "manual" | "auto";
+
 export type MemoryMode = "lean" | "balanced" | "full";
 
 export interface MemoryConfig {
@@ -105,6 +107,8 @@ export interface McliConfig {
   waitOnRateLimit?: boolean;
   /** Unified headless permission posture across Claude, Codex, Agy & Kimi */
   permissionMode: PermissionMode;
+  /** Execution mode: "manual" (ask before external dirs/shell/checklists) or "auto" (Full Automate within upfront-approved directories) */
+  executionMode?: ExecutionMode;
   /** Extra external directories always passed via --add-dir to Claude, Codex & Agy */
   allowedDirs?: string[];
   /** Tool permission rules always passed via --allowedTools (e.g. "Bash(python3:*)") */
@@ -164,6 +168,10 @@ export interface SessionData {
   allowedTools?: string[];
   /** Session-level permission mode escalation persisted across resumes */
   permissionMode?: PermissionMode;
+  /** Session-level execution mode ("manual" | "auto") persisted across resumes */
+  executionMode?: ExecutionMode;
+  /** Whether the user has completed the upfront directory authorization for Full Automate mode in this session */
+  autoModeDirsConfirmed?: boolean;
 }
 
 export interface StreamEvent {
@@ -194,6 +202,7 @@ export interface RunAgentOptions {
   cwd: string;
   model?: string;
   permissionMode?: PermissionMode;
+  executionMode?: ExecutionMode;
   allowedDirs?: string[];
   allowedTools?: string[];
   sessionId?: string;

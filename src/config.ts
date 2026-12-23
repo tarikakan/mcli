@@ -121,6 +121,10 @@ export function loadConfig(): McliConfig {
         parsed.permissionMode === "full"
           ? parsed.permissionMode
           : defaults.permissionMode,
+      executionMode:
+        parsed.executionMode === "manual" || parsed.executionMode === "auto"
+          ? parsed.executionMode
+          : undefined,
       allowedDirs: Array.isArray(parsed.allowedDirs)
         ? parsed.allowedDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
         : undefined,

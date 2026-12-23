@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AgentId, PermissionDenial, PermissionMode } from "./types.ts";
+import type { AgentId, ExecutionMode, PermissionDenial, PermissionMode } from "./types.ts";
 
 export interface DetectedPermissionRequest {
   requestedDirs: string[];
@@ -11,7 +11,8 @@ export interface DetectedPermissionRequest {
 }
 
 export function normalizeDirPath(rawPath: string, cwd: string): string {
-  const cleaned = rawPath.trim().replace(/^["'`(<[]+|[.,;:!?"'`)>\]]+$/g, "");
+  const unescaped = rawPath.trim().replace(/\\([ ()'"])/g, "$1");
+  const cleaned = unescaped.replace(/^["'`(<[]+|[.,;:!?"'`)>\]]+$/g, "");
   if (!cleaned) return "";
   const expanded =
     cleaned === "~"
@@ -53,6 +54,112 @@ export function resolveExistingDir(rawPath: string, cwd: string): string | undef
 export function isPathInsideDir(targetPath: string, parentDir: string): boolean {
   const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function getAuthorizedDirectoryList(cwd: string, allowedDirs: string[] = []): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of [cwd, ...allowedDirs]) {
+    const norm = normalizeDirPath(raw, cwd);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      roots.push(norm);
+    }
+  }
+  return roots;
+}
+
+/**
+ * Returns true if every candidate directory is inside `cwd` or one of `authorizedDirs`.
+ */
+export function areAllDirsAuthorized(
+  candidateDirs: string[],
+  cwd: string,
+  authorizedDirs: string[],
+): boolean {
+  const roots = getAuthorizedDirectoryList(cwd, authorizedDirs);
+  return candidateDirs.every((dir) => {
+    const norm = normalizeDirPath(dir, cwd);
+    return norm ? roots.some((root) => isPathInsideDir(norm, root)) : true;
+  });
+}
+
+/**
+ * Builds the policy block injected into prompts when Full Automate mode is active.
+ */
+export function buildFullAutomatePromptPrefix(cwd: string, allowedDirs: string[] = []): string {
+  const roots = getAuthorizedDirectoryList(cwd, allowedDirs);
+  const dirLines = roots.map((d, idx) =>
+    idx === 0 ? `- ${d} (workspace)` : `- ${d}`,
+  );
+  return [
+    `<execution_mode mode="full-automate">`,
+    `Full Automate mode is active. The user has already granted full upfront permission for all agents to read, write, edit, create files, and run shell/build/test commands autonomously within the authorized directories below:`,
+    ...dirLines,
+    ``,
+    `Rules for Full Automate mode:`,
+    `1. Execute the task end-to-end autonomously — do NOT pause to ask for permission, confirmation, or approval checklists for operations inside the authorized directories.`,
+    `2. Stay strictly within the authorized directories listed above. Do NOT read, write, or modify files outside them.`,
+    `3. If a task strictly requires accessing a directory outside the authorized list, stop and clearly state the exact directory path needed.`,
+    `</execution_mode>`,
+  ].join("\n");
+}
+
+/**
+ * Prepends the Full Automate directory scope policy when `executionMode === "auto"`.
+ * Leaves prompts completely unchanged in `"manual"` mode.
+ */
+export function prependExecutionModePolicy(
+  prompt: string,
+  executionMode: ExecutionMode | undefined,
+  cwd: string,
+  allowedDirs: string[] = [],
+): string {
+  if (executionMode !== "auto") return prompt;
+  return `${buildFullAutomatePromptPrefix(cwd, allowedDirs)}\n\n${prompt}`;
+}
+
+/**
+ * Extracts existing external directories explicitly referenced in a user prompt
+ * (e.g. `/Volumes/Data/project` or `~/Datasets/run1`), excluding `cwd`, `alreadyAllowed`,
+ * system binary paths, `/`, and the home root itself.
+ */
+export function extractPromptExistingDirs(
+  prompt: string,
+  cwd: string,
+  alreadyAllowed: string[] = [],
+): string[] {
+  if (!prompt.trim()) return [];
+  const roots = getAuthorizedDirectoryList(cwd, alreadyAllowed);
+  const homeDir = path.resolve(os.homedir());
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  const candidates: string[] = [];
+  const absRegex = /(?:^|[\s"'`(])((?:\/[A-Za-z0-9._@+-]+){2,}\/?)/g;
+  for (const m of prompt.matchAll(absRegex)) {
+    if (m[1]) candidates.push(m[1]);
+  }
+  const tildeRegex = /(?:^|[\s"'`(])(~\/[A-Za-z0-9._@+/ -]*[A-Za-z0-9._@+-])/g;
+  for (const m of prompt.matchAll(tildeRegex)) {
+    if (m[1]) candidates.push(m[1]);
+  }
+
+  for (const raw of candidates) {
+    const cleaned = raw.trim().replace(/[.,;:!?"'`)>\]]+$/, "");
+    if (!cleaned || cleaned.startsWith("/dev/") || cleaned.startsWith("/proc/")) continue;
+    const norm = normalizeDirPath(cleaned, cwd);
+    if (!norm || norm === "/" || norm === homeDir) continue;
+    if (isSystemBinaryPath(norm)) continue;
+    const existing = resolveExistingDir(cleaned, cwd);
+    if (!existing || existing === "/" || existing === homeDir) continue;
+    if (roots.some((root) => isPathInsideDir(existing, root))) continue;
+    if (!seen.has(existing)) {
+      seen.add(existing);
+      out.push(existing);
+    }
+  }
+  return out;
 }
 
 export function filterExistingDirs(dirs: string[], cwd: string): string[] {
@@ -110,10 +217,10 @@ function isSystemBinaryPath(absPath: string): boolean {
 }
 
 const PERMISSION_TRIGGER_REGEX =
-  /(?:read\s+access\s+to|write\s+access\s+to|access\s+to|permission\s+(?:wasn't|was\s+not|not)\s+granted|haven't\s+granted|has\s+not\s+been\s+granted|was\s+blocked|was\s+denied|auto-?denied|permission\s+denied|not\s+permitted|requires?\s+(?:user\s+)?(?:approval|permission|authorization|access)|grant\s+(?:read|write)?\s*access|outside\s+(?:the\s+)?(?:workspace|sandbox|allowed\s+directories)|blocked\s+by\s+(?:the\s+)?sandbox|cannot\s+(?:read|write|access)\s+outside|need(?:s)?\s+(?:read|write)?\s*access\s+to|running\s+non-interactively|non-interactive\s+(?:mode|session)|approval\s+(?:cannot|could\s+not)\s+be\s+given|\.claude\/settings(?:\.local)?\.json|etkileşimsiz\s+(?:çalışıyor|oturum|mod)|onay\s+verilemediği\s+için\s+reddedil|onay\s+(?:verilemedi|verilmedi|gerekiyor|bekliyor)|izin\s+(?:verin|verilmedi|verilmiyor|gerekiyor|ayarların[ıi]|listesi|sorulduğunda|yok)|izni\s+(?:yok|verilmedi|gerekiyor)|engellenenler\s*:|(?:komut|araç|betik|erişim)\w*[^\n]{0,60}(?:reddedil(?:di|iyor)|engellend|çalıştırılam[ıi]yor))/iu;
+  /(?:read\s+access\s+to|write\s+access\s+to|access\s+to|permission\s+(?:wasn't|was\s+not|not)\s+granted|haven't\s+granted|has\s+not\s+been\s+granted|was\s+blocked|was\s+denied|auto-?denied|permission\s+(?:denied|check\s+failed)|not\s+permitted|requires?\s+(?:user\s+)?(?:approval|permission|authorization|access)|headless\s+mode\s+cannot\s+prompt|grant\s+(?:read|write)?\s*access|outside\s+(?:the\s+)?(?:workspace|sandbox|allowed\s+directories)|blocked\s+by\s+(?:the\s+)?sandbox|cannot\s+(?:read|write|access)\s+outside|need(?:s)?\s+(?:read|write)?\s*access\s+to|running\s+non-interactively|non-interactive\s+(?:mode|session)|approval\s+(?:cannot|could\s+not)\s+be\s+given|\.claude\/settings(?:\.local)?\.json|etkileşimsiz\s+(?:çalışıyor|oturum|mod)|onay\s+verilemediği\s+için\s+reddedil|onay\s+(?:verilemedi|verilmedi|gerekiyor|bekliyor)|izin\s+(?:verin|verilmedi|verilmiyor|gerekiyor|ayarların[ıi]|listesi|sorulduğunda|yok)|izni\s+(?:yok|verilmedi|gerekiyor)|engellenenler\s*:|(?:komut|araç|betik|erişim)\w*[^\n]{0,60}(?:reddedil(?:di|iyor)|engellend|çalıştırılam[ıi]yor))/iu;
 
 const SHELL_BLOCKED_REGEX =
-  /(?:shell\s+(?:copy|command|exec|execution)\b.*(?:blocked|denied|not\s+permitted|not\s+granted)|bash\b.*(?:blocked|denied|not\s+permitted|not\s+granted)|command\s+(?:was\s+)?(?:blocked|denied)|sandbox\s+blocked\s+command|cannot\s+(?:run|execute)\s+(?:shell|bash|commands?)|unable\s+to\s+(?:run|execute)\s+(?:shell|bash|commands?)|running\s+non-interactively|non-interactive\s+(?:mode|session)|\.claude\/settings(?:\.local)?\.json|etkileşimsiz\s+(?:çalışıyor|oturum|mod)|onay\s+verilemediği\s+için\s+reddedil|engellenenler\s*:|(?:python3?|unzip|uv|soffice|bash|sh|node|npm)\b[^\n]{0,50}(?:çalıştırılam[ıi]yor|reddedil|engellend)|izin\s+(?:listesi|ayarların[ıi]|verin))/iu;
+  /(?:shell\s+(?:copy|command|exec|execution)\b.*(?:blocked|denied|not\s+permitted|not\s+granted)|bash\b.*(?:blocked|denied|not\s+permitted|not\s+granted)|command\s+(?:was\s+)?(?:blocked|denied)|required\s+the\s+"?command"?\s+permission|headless\s+mode\s+cannot\s+prompt|--dangerously-skip-permissions|sandbox\s+blocked\s+command|cannot\s+(?:run|execute)\s+(?:shell|bash|commands?)|unable\s+to\s+(?:run|execute)\s+(?:shell|bash|commands?)|running\s+non-interactively|non-interactive\s+(?:mode|session)|\.claude\/settings(?:\.local)?\.json|etkileşimsiz\s+(?:çalışıyor|oturum|mod)|onay\s+verilemediği\s+için\s+reddedil|engellenenler\s*:|(?:python3?|unzip|uv|soffice|bash|sh|node|npm)\b[^\n]{0,50}(?:çalıştırılam[ıi]yor|reddedil|engellend)|izin\s+(?:listesi|ayarların[ıi]|verin))/iu;
 
 const EXPLICIT_TOOL_RULE_REGEX =
   /\b((?:Bash|Read|Edit|Write|MultiEdit|Glob|Grep|WebFetch|NotebookEdit|mcp__[A-Za-z0-9_.-]+)\([^()\r\n]{1,120}\))/g;
@@ -187,7 +294,10 @@ export function detectPermissionRequest(opts: {
 
   // 1. Structured permission denials emitted directly by CLI stream (language-independent)
   for (const denial of denials) {
-    const isFileTool = /^(?:Read|Edit|Write|MultiEdit|Glob|Grep)$/i.test(denial.toolName);
+    const isFileTool =
+      /^(?:Read|Edit|Write|MultiEdit|Glob|Grep|read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file|list_dir|find_by_name|grep_search)$/i.test(
+        denial.toolName,
+      );
     if (isFileTool && denial.detail && path.isAbsolute(denial.detail)) {
       addDirCandidate(denial.detail, false);
     } else {

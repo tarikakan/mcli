@@ -1,6 +1,6 @@
 import { resolveModelAlias } from "./models.ts";
 import { AGENT_IDS, targetKey } from "./types.ts";
-import type { AgentId, AgentTarget, PermissionMode } from "./types.ts";
+import type { AgentId, AgentTarget, ExecutionMode, PermissionMode } from "./types.ts";
 
 export interface ParsedCliArgs {
   agents: AgentId[];
@@ -13,6 +13,7 @@ export interface ParsedCliArgs {
   model?: string;
   session?: string;
   permissionMode?: PermissionMode;
+  executionMode?: ExecutionMode;
   discuss?: boolean;
   discussionRounds?: number;
   noSynthesis: boolean;
@@ -37,6 +38,7 @@ export interface ParsedInlineInput {
   addDirs: string[];
   modelOverride?: string;
   permissionMode?: PermissionMode;
+  executionMode?: ExecutionMode;
   discuss?: boolean;
   discussionRounds?: number;
   noSynthesis: boolean;
@@ -72,6 +74,11 @@ const RESERVED_FLAGS = new Set<string>([
   "--allow-edits",
   "--yolo",
   "--full-auto",
+  "--mode",
+  "--auto",
+  "--automate",
+  "--full-automate",
+  "--manual",
   "--session",
   "-s",
   "--new",
@@ -96,6 +103,26 @@ export function parsePermissionModeValue(raw: string | undefined): PermissionMod
   if (v === "read-only" || v === "readonly" || v === "ro" || v === "plan") return "read-only";
   if (v === "edit" || v === "edits" || v === "accept-edits" || v === "workspace-write") return "edit";
   if (v === "full" || v === "auto" || v === "yolo" || v === "bypass" || v === "all") return "full";
+  return undefined;
+}
+
+export function parseExecutionModeValue(raw: string | undefined): ExecutionMode | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase().replace(/[_\s]+/g, "-");
+  if (
+    v === "auto" ||
+    v === "automate" ||
+    v === "full-automate" ||
+    v === "full-auto" ||
+    v === "fullauto" ||
+    v === "autonomous" ||
+    v === "unattended"
+  ) {
+    return "auto";
+  }
+  if (v === "manual" || v === "interactive" || v === "ask" || v === "normal" || v === "default") {
+    return "manual";
+  }
   return undefined;
 }
 
@@ -244,6 +271,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let model: string | undefined;
   let session: string | undefined;
   let permissionMode: PermissionMode | undefined;
+  let executionMode: ExecutionMode | undefined;
   let discuss: boolean | undefined;
   let discussionRounds: number | undefined;
   let noSynthesis = false;
@@ -364,6 +392,31 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
     if (arg === "--yolo" || arg === "--full-auto") {
       permissionMode = "full";
+      pendingModelTarget = undefined;
+      continue;
+    }
+    if (arg === "--auto" || arg === "--automate" || arg === "--full-automate") {
+      executionMode = "auto";
+      pendingModelTarget = undefined;
+      continue;
+    }
+    if (arg === "--manual") {
+      executionMode = "manual";
+      pendingModelTarget = undefined;
+      continue;
+    }
+    if (arg === "--mode") {
+      const parsedMode = parseExecutionModeValue(argv[i + 1]);
+      if (parsedMode) {
+        executionMode = parsedMode;
+        i++;
+      }
+      pendingModelTarget = undefined;
+      continue;
+    }
+    if (arg.startsWith("--mode=")) {
+      const parsedMode = parseExecutionModeValue(arg.slice("--mode=".length));
+      if (parsedMode) executionMode = parsedMode;
       pendingModelTarget = undefined;
       continue;
     }
@@ -504,6 +557,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     model,
     session,
     permissionMode,
+    executionMode,
     discuss,
     discussionRounds,
     noSynthesis,
@@ -608,6 +662,7 @@ export function parseInlineInput(raw: string): ParsedInlineInput {
   const promptTokens: string[] = [];
   let modelOverride: string | undefined;
   let permissionMode: PermissionMode | undefined;
+  let executionMode: ExecutionMode | undefined;
   let discuss: boolean | undefined;
   let discussionRounds: number | undefined;
   let noSynthesis = false;
@@ -669,6 +724,33 @@ export function parseInlineInput(raw: string): ParsedInlineInput {
       permissionMode = "full";
       pendingModelTarget = undefined;
       continue;
+    }
+    if (text === "--auto" || text === "--automate" || text === "--full-automate") {
+      executionMode = "auto";
+      pendingModelTarget = undefined;
+      continue;
+    }
+    if (text === "--manual") {
+      executionMode = "manual";
+      pendingModelTarget = undefined;
+      continue;
+    }
+    if (text === "--mode") {
+      const parsedMode = parseExecutionModeValue(nextText);
+      if (parsedMode) {
+        executionMode = parsedMode;
+        i++;
+        pendingModelTarget = undefined;
+        continue;
+      }
+    }
+    if (text.startsWith("--mode=")) {
+      const parsedMode = parseExecutionModeValue(text.slice("--mode=".length));
+      if (parsedMode) {
+        executionMode = parsedMode;
+        pendingModelTarget = undefined;
+        continue;
+      }
     }
     if (text === "--perm" || text === "--permission" || text === "--permissions") {
       const parsedPerm = parsePermissionModeValue(nextText);
@@ -799,13 +881,18 @@ export function parseInlineInput(raw: string): ParsedInlineInput {
     addDirs,
     modelOverride,
     permissionMode,
+    executionMode,
     discuss,
     discussionRounds,
     noSynthesis,
     listModels,
     listSkills,
     prompt,
-    switchOnly: !listModels && !listSkills && (targets.length > 0 || Boolean(modelOverride)) && prompt.length === 0,
+    switchOnly:
+      !listModels &&
+      !listSkills &&
+      (targets.length > 0 || Boolean(modelOverride) || Boolean(executionMode)) &&
+      prompt.length === 0,
     isSlashCommand: false,
   };
 }

@@ -2,7 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { detectAllAgents, getAdapter } from "../adapters/index.ts";
-import { isAgentId, parseInlineInput, parsePermissionModeValue } from "../cli-args.ts";
+import {
+  isAgentId,
+  parseExecutionModeValue,
+  parseInlineInput,
+  parsePermissionModeValue,
+} from "../cli-args.ts";
 import { getConfigPath, saveConfig } from "../config.ts";
 import { runAgentDiscussion } from "../discussion.ts";
 import type { PermissionApprovalDecision } from "../discussion.ts";
@@ -15,9 +20,12 @@ import {
 import { discoverAllAgentModels, discoverModelsForAgent, resolveModelAlias } from "../models.ts";
 import {
   detectPermissionRequest,
+  extractPromptExistingDirs,
+  getAuthorizedDirectoryList,
   isToolAllowRule,
   normalizeDirPath,
   normalizeToolRule,
+  prependExecutionModePolicy,
   resolveExistingDir,
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
@@ -52,6 +60,7 @@ import type {
   AgentId,
   AgentTarget,
   ChatMessage,
+  ExecutionMode,
   McliConfig,
   PermissionMode,
   SessionData,
@@ -197,6 +206,7 @@ export interface OneShotOptions {
   modelOverride?: string;
   agentModels?: Partial<Record<AgentId, string>>;
   permissionMode?: PermissionMode;
+  executionMode?: ExecutionMode;
   discuss?: boolean;
   discussionRounds?: number;
   synthesize?: boolean;
@@ -244,6 +254,90 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
   };
   process.on("SIGINT", onSigInt);
 
+  const executionMode: ExecutionMode =
+    opts.executionMode ?? opts.session.executionMode ?? opts.config.executionMode ?? "manual";
+  const effectivePermMode: PermissionMode =
+    executionMode === "auto" ? "full" : (opts.permissionMode ?? opts.config.permissionMode);
+
+  // Interactive one-shot CLI with --full-automate (TTY, no --add-dir supplied yet, not confirmed in session):
+  // ask upfront which directories agents may reach before launching the task/discussion.
+  const interactiveOneShotAutoSetup =
+    executionMode === "auto" &&
+    !opts.onPermissionRequest &&
+    Boolean(process.stdin.isTTY && process.stdout.isTTY) &&
+    !(opts.addDirs && opts.addDirs.length > 0) &&
+    !opts.session.autoModeDirsConfirmed;
+
+  if (interactiveOneShotAutoSetup) {
+    const cwdNorm = normalizeDirPath(opts.cwd, opts.cwd);
+    const prefilled = Array.from(
+      new Set([
+        ...(opts.config.allowedDirs ?? []),
+        ...(opts.session.allowedDirs ?? []),
+        ...extractPromptExistingDirs(opts.prompt, opts.cwd, [
+          ...(opts.config.allowedDirs ?? []),
+          ...(opts.session.allowedDirs ?? []),
+        ]),
+      ]),
+    )
+      .map((d) => normalizeDirPath(d, opts.cwd))
+      .filter((d) => d && d !== cwdNorm);
+
+    process.stderr.write(style("\n⚡ Full Automate — Authorize Directories:\n", BOLD, FG.brightGreen));
+    process.stderr.write(`  ${style("✓", FG.brightGreen)} ${opts.cwd} ${style("(workspace · cwd)", DIM)}\n`);
+    for (const d of prefilled) {
+      process.stderr.write(`  ${style("✓", FG.brightGreen)} ${d}\n`);
+    }
+    process.stderr.write(
+      style(
+        '  Type extra directory path to add, "-<path>" to remove, or press Enter to start:\n',
+        DIM,
+      ),
+    );
+
+    const rlSetup = readline.createInterface({
+      input: process.stdin,
+      output: process.stderr,
+      terminal: true,
+    });
+    try {
+      while (true) {
+        const raw = await new Promise<string | null>((resolve) => {
+          const onClose = (): void => resolve(null);
+          rlSetup.once("close", onClose);
+          rlSetup.question(style("  Authorize dir (Enter to start): ", FG.brightCyan), (ans) => {
+            rlSetup.off("close", onClose);
+            resolve(ans);
+          });
+        });
+        if (raw === null) break;
+        const trimmed = raw.trim();
+        if (!trimmed) break;
+        if (trimmed.startsWith("-")) {
+          const target = normalizeDirPath(trimmed.slice(1), opts.cwd);
+          const idx = prefilled.indexOf(target);
+          if (idx !== -1) {
+            prefilled.splice(idx, 1);
+            process.stderr.write(style(`  Removed: ${target}\n`, FG.yellow));
+          }
+          continue;
+        }
+        const resolved = resolveExistingDir(trimmed, opts.cwd);
+        const norm = resolved ?? normalizeDirPath(trimmed, opts.cwd);
+        if (norm && norm !== cwdNorm && !prefilled.includes(norm)) {
+          prefilled.push(norm);
+          process.stderr.write(style(`  ✓ Added: ${norm}\n`, FG.brightGreen));
+        }
+      }
+    } finally {
+      rlSetup.close();
+    }
+
+    opts.session.allowedDirs = prefilled;
+    opts.session.executionMode = "auto";
+    opts.session.autoModeDirsConfirmed = true;
+  }
+
   const effectiveLimits = getEffectiveContextConfig(
     opts.config,
     opts.noContext ? false : opts.config.shareContext,
@@ -251,7 +345,8 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
   const effectiveConfig: McliConfig = {
     ...opts.config,
     ...effectiveLimits,
-    permissionMode: opts.permissionMode ?? opts.config.permissionMode,
+    permissionMode: effectivePermMode,
+    executionMode,
   };
 
   const targets = normalizeTargets(opts);
@@ -340,6 +435,7 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
         skills: activeSkills,
         allowedDirs: effectiveAllowedDirs,
         allowedTools: effectiveAllowedTools,
+        executionMode,
         cwd: opts.cwd,
         config: effectiveConfig,
         rounds,
@@ -482,8 +578,15 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
             );
           }
           streamedAnyText = false;
+          const baseWithSuffix = extraSuffix ? `${fullPrompt}\n\n${extraSuffix}` : fullPrompt;
+          const promptWithPolicy = prependExecutionModePolicy(
+            baseWithSuffix,
+            executionMode,
+            opts.cwd,
+            allowedDirs,
+          );
           return adapter.run({
-            prompt: extraSuffix ? `${fullPrompt}\n\n${extraSuffix}` : fullPrompt,
+            prompt: promptWithPolicy,
             rawUserPrompt: extraSuffix ? `${opts.prompt}\n\n${extraSuffix}` : opts.prompt,
             history: historySnapshot,
             sessionSummary: opts.session.summary,
@@ -493,6 +596,7 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
             cwd: opts.cwd,
             model: resolvedModel,
             permissionMode: permMode,
+            executionMode,
             allowedDirs,
             allowedTools,
             sessionId: opts.session.agentSessions[agent],
@@ -575,6 +679,7 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
             agent,
           });
           if (!detected) break;
+          if (executionMode === "auto" && detected.requestedDirs.length === 0) break;
           if (opts.onPermissionRequest) {
             const decision = await opts.onPermissionRequest({
               participantLabel: formatTargetLabel(target),
@@ -625,9 +730,35 @@ export async function runOneShot(opts: OneShotOptions): Promise<number> {
           }
         }
 
-        if (!controller.signal.aborted && !result.aborted && opts.onUserInputRequest) {
+        if (!controller.signal.aborted && !result.aborted) {
           const question = detectUserQuestion(result.text);
-          if (question) {
+          if (question && executionMode === "auto") {
+            const unapprovedDirs = detectPermissionRequest({
+              text: result.text,
+              error: result.error,
+              permissionDenials: result.permissionDenials,
+              cwd: opts.cwd,
+              alreadyAllowedDirs: effectiveAllowedDirs,
+              alreadyAllowedTools: effectiveAllowedTools,
+              currentPerm: "full",
+              agent,
+            });
+            if (!unapprovedDirs || unapprovedDirs.requestedDirs.length === 0) {
+              const autoDirective =
+                "Full Automate mode is active. Do not pause for confirmation or checklists — proceed autonomously with the recommended/best approach strictly within the authorized directories and complete the task.";
+              const extraSuffix = `Your previous message paused to ask:\n${result.text.trim()}\n\n<user_decision>\n${autoDirective}\n</user_decision>`;
+              result = await runAdapterOnce(
+                effectiveAllowedDirs,
+                effectiveAllowedTools,
+                "full",
+                true,
+                extraSuffix,
+              );
+              if (streamedAnyText && !result.text.endsWith("\n")) {
+                process.stdout.write("\n");
+              }
+            }
+          } else if (question && opts.onUserInputRequest) {
             const response = await opts.onUserInputRequest({
               participantLabel: formatTargetLabel(target),
               question,
@@ -730,6 +861,7 @@ export interface PlainReplOptions {
   modelOverride?: string;
   agentModels?: Partial<Record<AgentId, string>>;
   permissionMode?: PermissionMode;
+  executionMode?: ExecutionMode;
   addDirs?: string[];
   agentDiscussion?: boolean;
   discussionRounds?: number;
@@ -740,6 +872,8 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
   let shareContext = opts.config.shareContext;
   let permissionMode: PermissionMode =
     opts.permissionMode ?? opts.session.permissionMode ?? opts.config.permissionMode;
+  let executionMode: ExecutionMode =
+    opts.executionMode ?? opts.session.executionMode ?? opts.config.executionMode ?? "manual";
   let agentDiscussion = opts.agentDiscussion ?? opts.config.agentDiscussion;
   let discussionRounds = opts.discussionRounds ?? opts.config.discussionRounds;
   const modelOverrides: Partial<Record<AgentId, string>> = { ...opts.agentModels };
@@ -767,7 +901,7 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
     closed = true;
   });
 
-  const ask = (): Promise<string | null> =>
+  const askLine = (promptText: string): Promise<string | null> =>
     new Promise((resolve) => {
       if (closed) {
         resolve(null);
@@ -775,12 +909,133 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
       }
       const onClose = (): void => resolve(null);
       rl.once("close", onClose);
-      const promptLabel = `${agentFg(activeAgent)}${BOLD}[--${activeAgent}]${RESET} ❯ `;
-      rl.question(promptLabel, (answer) => {
+      rl.question(promptText, (answer) => {
         rl.off("close", onClose);
         resolve(answer);
       });
     });
+
+  const runFullAutomateDirSetup = async (
+    extraDirs: string[] = [],
+    promptHint?: string,
+  ): Promise<void> => {
+    const cwdNorm = normalizeDirPath(opts.cwd, opts.cwd);
+    const promptSuggested = promptHint
+      ? extractPromptExistingDirs(promptHint, opts.cwd, [
+          ...(opts.config.allowedDirs ?? []),
+          ...(opts.session.allowedDirs ?? []),
+          ...extraDirs,
+        ])
+      : [];
+    const existing = Array.from(
+      new Set([
+        ...(opts.config.allowedDirs ?? []),
+        ...(opts.session.allowedDirs ?? []),
+        ...(opts.addDirs ?? []),
+        ...extraDirs,
+        ...promptSuggested,
+      ]),
+    )
+      .map((d) => normalizeDirPath(d, opts.cwd))
+      .filter((d) => d && d !== cwdNorm);
+
+    const printAuthorized = (): void => {
+      console.log(style("\nFull Automate — Authorized Directories:", BOLD, FG.brightGreen));
+      console.log(`  ${style("✓", FG.brightGreen)} ${opts.cwd} ${style("(workspace · cwd)", DIM)}`);
+      for (const d of existing) {
+        console.log(`  ${style("✓", FG.brightGreen)} ${d}`);
+      }
+    };
+
+    printAuthorized();
+    console.log(
+      style(
+        "  All agents will operate freely inside these directories with zero permission prompts.",
+        DIM,
+      ),
+    );
+    console.log(
+      style(
+        '  Type a directory path to add, "-<path>" to remove, or press Enter on an empty line to start.\n',
+        DIM,
+      ),
+    );
+
+    while (!closed) {
+      const raw = await askLine(style("  Authorize dir (Enter to confirm): ", FG.brightCyan));
+      if (raw === null) break;
+      const trimmed = raw.trim();
+      if (!trimmed) break;
+      if (trimmed.startsWith("-")) {
+        const target = normalizeDirPath(trimmed.slice(1), opts.cwd);
+        const idx = existing.indexOf(target);
+        if (idx !== -1) {
+          existing.splice(idx, 1);
+          console.log(style(`  Removed: ${target}`, FG.yellow));
+        } else {
+          console.log(style(`  Not in list: ${target}`, FG.yellow));
+        }
+        continue;
+      }
+      const resolved = resolveExistingDir(trimmed, opts.cwd);
+      const norm = resolved ?? normalizeDirPath(trimmed, opts.cwd);
+      if (!norm) continue;
+      if (norm === normalizeDirPath(opts.cwd, opts.cwd)) {
+        console.log(style("  Workspace (cwd) is already authorized.", DIM));
+        continue;
+      }
+      if (!existing.includes(norm)) {
+        existing.push(norm);
+      }
+      if (resolved) {
+        console.log(style(`  ✓ Added: ${norm}`, FG.brightGreen));
+      } else {
+        console.log(style(`  ✓ Added (not found on disk yet): ${norm}`, FG.yellow));
+      }
+    }
+
+    opts.session.allowedDirs = existing;
+    opts.session.executionMode = "auto";
+    opts.session.autoModeDirsConfirmed = true;
+    executionMode = "auto";
+    saveSession(opts.session);
+    const total = getAuthorizedDirectoryList(opts.cwd, existing).length;
+    console.log(
+      style(
+        `\n⚡ Full Automate mode active (${total} authorized ${total === 1 ? "directory" : "directories"}).\n`,
+        BOLD,
+        FG.brightGreen,
+      ),
+    );
+  };
+
+  if (process.stdin.isTTY && !closed) {
+    if (opts.executionMode === "auto") {
+      await runFullAutomateDirSetup();
+    } else if (!opts.executionMode && !opts.session.executionMode && !opts.config.executionMode) {
+      console.log(style("Choose Execution Mode:", BOLD, FG.brightWhite));
+      console.log(`  ${style("[1]", BOLD, FG.brightCyan)} Manual ${style("(default — existing style, asks for permissions)", DIM)}`);
+      console.log(`  ${style("[2]", BOLD, FG.brightGreen)} Full Automate ${style("(approve target directories upfront, then zero prompts)", DIM)}`);
+      const ans = await askLine(style("Select mode [1/2] (Enter=Manual): ", FG.brightCyan));
+      const trimmed = (ans ?? "").trim().toLowerCase();
+      if (trimmed === "2" || parseExecutionModeValue(trimmed) === "auto") {
+        await runFullAutomateDirSetup();
+      } else {
+        executionMode = "manual";
+        opts.session.executionMode = "manual";
+        saveSession(opts.session);
+        console.log(style("Mode: Manual (existing style). Switch anytime with /mode auto.\n", DIM));
+      }
+    } else if (executionMode === "auto" && !opts.session.autoModeDirsConfirmed) {
+      await runFullAutomateDirSetup();
+    }
+  }
+
+  const ask = (): Promise<string | null> => {
+    const modeTag = executionMode === "auto" ? `${style("⚡auto ", FG.brightGreen, BOLD)}` : "";
+    const promptLabel = `${modeTag}${agentFg(activeAgent)}${BOLD}[--${activeAgent}]${RESET} ❯ `;
+    return askLine(promptLabel);
+  };
 
   while (true) {
     const line = await ask();
@@ -820,10 +1075,47 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
             "  --claude --codex <prompt>  Ask multiple agents in one turn",
             "",
             style("Commands:", BOLD),
-            "  /status, /clear, /history, /context [on|off], /model <name>, /session [list|load <name>], /copy, /export <file>, /exit",
+            "  /mode [auto|manual|status|save], /status, /clear, /history, /context [on|off], /model <name>, /session [list|load <name>], /copy, /export <file>, /exit",
             "",
           ].join("\n"),
         );
+      } else if (cmd === "mode" || cmd === "auto" || cmd === "automate" || cmd === "full-automate" || cmd === "manual") {
+        const rawArg =
+          cmd === "auto" || cmd === "automate" || cmd === "full-automate"
+            ? "auto"
+            : cmd === "manual"
+              ? "manual"
+              : args.trim();
+        const sub = rawArg.toLowerCase();
+        if (!sub || sub === "status" || sub === "show") {
+          const authDirs = getAuthorizedDirectoryList(opts.cwd, [
+            ...(opts.config.allowedDirs ?? []),
+            ...(opts.session.allowedDirs ?? []),
+          ]);
+          console.log(
+            [
+              `\n${style("Execution Mode:", BOLD)} ${executionMode === "auto" ? style("Full Automate (auto)", BOLD, FG.brightGreen) : style("Manual (manual)", BOLD, FG.brightCyan)}`,
+              `  Authorized directories: ${authDirs.join(", ")}`,
+              `  Use /mode auto (configure dirs & enable Full Automate), /mode manual, or /mode save.\n`,
+            ].join("\n"),
+          );
+        } else if (sub === "save") {
+          opts.config.executionMode = executionMode;
+          const savedPath = saveConfig(opts.config);
+          console.log(style(`Saved default mode "${executionMode}" to ${savedPath}`, FG.green));
+        } else {
+          const parsedMode = parseExecutionModeValue(rawArg);
+          if (parsedMode === "auto") {
+            await runFullAutomateDirSetup();
+          } else if (parsedMode === "manual") {
+            executionMode = "manual";
+            opts.session.executionMode = "manual";
+            saveSession(opts.session);
+            console.log(style("Switched to Manual mode (existing interactive permission style).", FG.brightCyan));
+          } else {
+            console.log(style("Usage: /mode [auto | manual | status | save]", FG.yellow));
+          }
+        }
       } else if (cmd === "status" || cmd === "agents") {
         console.log(formatDoctorReport(opts.config));
       } else if (cmd === "clear") {
@@ -1206,11 +1498,17 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
       if (parsed.modelOverride) {
         modelOverrides[activeAgent] = resolveModelAlias(activeAgent, parsed.modelOverride);
       }
+      if (parsed.executionMode === "auto") {
+        await runFullAutomateDirSetup();
+      } else if (parsed.executionMode === "manual") {
+        executionMode = "manual";
+        opts.session.executionMode = "manual";
+      }
       saveSession(opts.session);
       const modLabel = modelOverrides[activeAgent] ? ` (model: ${modelOverrides[activeAgent]})` : "";
       console.log(
         style(
-          `Active agent: --${activeAgent} (${AGENT_META[activeAgent].label})${modLabel}`,
+          `Active agent: --${activeAgent} (${AGENT_META[activeAgent].label})${modLabel} · mode: ${executionMode}`,
           agentFg(activeAgent),
         ),
       );
@@ -1434,22 +1732,32 @@ export async function runPlainRepl(opts: PlainReplOptions): Promise<void> {
       return { note: raw || undefined };
     };
 
+    const turnExecutionMode = parsed.executionMode ?? executionMode;
+
+    if (
+      parsed.executionMode === "auto" &&
+      (executionMode !== "auto" || !opts.session.autoModeDirsConfirmed)
+    ) {
+      await runFullAutomateDirSetup(parsed.addDirs, parsed.prompt);
+    }
+
     await runOneShot({
       agents: targets.map((t) => t.agent),
       targets,
       skills: parsed.skills,
       addDirs: parsed.addDirs,
       prompt: parsed.prompt,
-      config: { ...opts.config, shareContext, permissionMode, agentDiscussion, discussionRounds },
+      config: { ...opts.config, shareContext, permissionMode, executionMode: turnExecutionMode, agentDiscussion, discussionRounds },
       session: opts.session,
       cwd: opts.cwd,
-      permissionMode: parsed.permissionMode ?? permissionMode,
+      permissionMode: turnExecutionMode === "auto" ? "full" : (parsed.permissionMode ?? permissionMode),
+      executionMode: turnExecutionMode,
       discuss: useDiscuss,
       discussionRounds: parsed.discussionRounds ?? discussionRounds,
       synthesize: !parsed.noSynthesis,
       saveToSession: true,
       onPermissionRequest: askApproval,
-      onUserInputRequest: askUserInput,
+      onUserInputRequest: turnExecutionMode === "auto" ? undefined : askUserInput,
     });
   }
 

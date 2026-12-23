@@ -1,5 +1,5 @@
 import { getAdapter } from "./adapters/index.ts";
-import { detectPermissionRequest } from "./permissions.ts";
+import { detectPermissionRequest, prependExecutionModePolicy } from "./permissions.ts";
 import type { DetectedPermissionRequest } from "./permissions.ts";
 import { detectRateLimit, waitWithAbort } from "./rate-limit.ts";
 import type { DetectedRateLimit, RateLimitWaitAction } from "./rate-limit.ts";
@@ -12,6 +12,7 @@ import type {
   AgentRunResult,
   AgentTarget,
   ChatMessage,
+  ExecutionMode,
   McliConfig,
   PermissionMode,
   StreamEvent,
@@ -44,6 +45,7 @@ export interface RunDiscussionOptions {
   skills?: SkillInfo[];
   allowedDirs?: string[];
   allowedTools?: string[];
+  executionMode?: ExecutionMode;
   cwd: string;
   config: McliConfig;
   rounds: number;
@@ -227,7 +229,8 @@ export async function runAgentDiscussion(
   const sessionAllowedTools: string[] = Array.from(
     new Set([...(opts.config.allowedTools ?? []), ...(opts.allowedTools ?? [])]),
   );
-  let sessionPerm: PermissionMode = opts.config.permissionMode;
+  const executionMode: ExecutionMode = opts.executionMode ?? opts.config.executionMode ?? "manual";
+  let sessionPerm: PermissionMode = executionMode === "auto" ? "full" : opts.config.permissionMode;
   const shouldWaitOnRateLimit = opts.waitOnRateLimit ?? opts.config.waitOnRateLimit !== false;
   const userClarifications: string[] = [];
 
@@ -262,8 +265,17 @@ export async function runAgentDiscussion(
 
     opts.onParticipantStart?.({ index, target, roundLabel, isRetry: overrides?.isRetry });
 
+    const effectiveDirs = overrides?.allowedDirs ?? sessionAllowedDirs;
+    const effectiveTools = overrides?.allowedTools ?? sessionAllowedTools;
+    const effectivePerm = overrides?.permissionMode ?? sessionPerm;
+
     const res = await adapter.run({
-      prompt: prependSkillsToPrompt(prompt, activeSkills),
+      prompt: prependExecutionModePolicy(
+        prependSkillsToPrompt(prompt, activeSkills),
+        executionMode,
+        opts.cwd,
+        effectiveDirs,
+      ),
       rawUserPrompt,
       history: opts.history,
       sessionSummary: opts.sessionSummary,
@@ -272,9 +284,10 @@ export async function runAgentDiscussion(
       skillsPromptBlock,
       cwd: opts.cwd,
       model: target.model,
-      permissionMode: overrides?.permissionMode ?? sessionPerm,
-      allowedDirs: overrides?.allowedDirs ?? sessionAllowedDirs,
-      allowedTools: overrides?.allowedTools ?? sessionAllowedTools,
+      permissionMode: effectivePerm,
+      executionMode,
+      allowedDirs: effectiveDirs,
+      allowedTools: effectiveTools,
       config: agentConfig,
       signal: opts.signal,
       onEvent: (event) => {
@@ -469,6 +482,9 @@ export async function runAgentDiscussion(
             agent: runItem.entry.target.agent,
           });
           if (!detected) break;
+          // In Full Automate mode, never prompt for operations inside already-authorized directories;
+          // only prompt if an agent explicitly asks to reach an unapproved directory outside the list.
+          if (executionMode === "auto" && detected.requestedDirs.length === 0) break;
 
           // If an earlier participant in this same round already got session-wide approval covering this exact request,
           // retry automatically without prompting the user a second time.
@@ -527,10 +543,50 @@ export async function runAgentDiscussion(
     }
 
     // Mid-discussion user option / confirmation prompt:
-    // If a participant (e.g. Codex) paused to ask the user to choose an option or confirm an assumption,
-    // let the user pick right here WITHOUT interrupting the discussion, retry that participant immediately,
-    // and propagate the decision to all subsequent rounds & synthesis.
-    if (opts.onUserInputRequest && !opts.signal.aborted) {
+    // In Manual mode, let the user pick right here without interrupting the discussion.
+    // In Full Automate mode, never pause for confirmations/checklists — auto-continue autonomously
+    // within the upfront-authorized directories.
+    if (executionMode === "auto" && !opts.signal.aborted) {
+      for (let idx = 0; idx < roundRuns.length; idx++) {
+        if (opts.signal.aborted) break;
+        const runItem = roundRuns[idx];
+        if (runItem.entry.result.aborted) continue;
+
+        const question = detectUserQuestion(runItem.entry.result.text);
+        if (!question) continue;
+
+        const unapprovedDirs = detectPermissionRequest({
+          text: runItem.entry.result.text,
+          error: runItem.entry.result.error,
+          permissionDenials: runItem.entry.result.permissionDenials,
+          cwd: opts.cwd,
+          alreadyAllowedDirs: sessionAllowedDirs,
+          alreadyAllowedTools: sessionAllowedTools,
+          currentPerm: "full",
+          agent: runItem.entry.target.agent,
+        });
+        if (unapprovedDirs && unapprovedDirs.requestedDirs.length > 0) continue;
+
+        const autoDirective =
+          "Full Automate mode is active. Do not pause for confirmation or checklists — proceed autonomously with the recommended/best approach strictly within the authorized directories and complete the task.";
+        const retryPrompt = `${runItem.prompt}\n\nYour previous message paused to ask:\n${runItem.entry.result.text.trim()}\n\n<user_decision>\n${autoDirective}\n</user_decision>`;
+        const retryRaw = `${runItem.rawForApi}\n\n${autoDirective}`;
+        const retryRes = await runParticipant(
+          runItem.entry.target,
+          idx,
+          runItem.entry.roundLabel,
+          retryPrompt,
+          retryRaw,
+          {
+            allowedDirs: sessionAllowedDirs,
+            allowedTools: sessionAllowedTools,
+            permissionMode: "full",
+            isRetry: true,
+          },
+        );
+        runItem.entry = { ...runItem.entry, result: retryRes };
+      }
+    } else if (opts.onUserInputRequest && !opts.signal.aborted) {
       for (let idx = 0; idx < roundRuns.length; idx++) {
         if (opts.signal.aborted) break;
         const runItem = roundRuns[idx];
@@ -707,6 +763,7 @@ export async function runAgentDiscussion(
           agent: synthTarget.agent,
         });
         if (!detected) break;
+        if (executionMode === "auto" && detected.requestedDirs.length === 0) break;
         const decision = await opts.onPermissionRequest({
           index: 0,
           target: synthTarget,

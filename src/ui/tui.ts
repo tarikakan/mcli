@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { detectAllAgents, getAdapter } from "../adapters/index.ts";
-import { isAgentId, parseInlineInput, parsePermissionModeValue } from "../cli-args.ts";
+import {
+  isAgentId,
+  parseExecutionModeValue,
+  parseInlineInput,
+  parsePermissionModeValue,
+} from "../cli-args.ts";
 import { getConfigPath, saveConfig } from "../config.ts";
 import { runAgentDiscussion } from "../discussion.ts";
 import type { PermissionApprovalDecision } from "../discussion.ts";
@@ -20,9 +25,12 @@ import {
 import type { ModelOption } from "../models.ts";
 import {
   detectPermissionRequest,
+  extractPromptExistingDirs,
+  getAuthorizedDirectoryList,
   isToolAllowRule,
   normalizeDirPath,
   normalizeToolRule,
+  prependExecutionModePolicy,
   resolveExistingDir,
 } from "../permissions.ts";
 import type { DetectedPermissionRequest } from "../permissions.ts";
@@ -60,6 +68,7 @@ import type {
   AgentId,
   AgentTarget,
   ChatMessage,
+  ExecutionMode,
   McliConfig,
   PermissionMode,
   SessionData,
@@ -95,6 +104,10 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 
 const SLASH_COMMANDS = [
   "/help",
+  "/mode",
+  "/full-automate",
+  "/auto",
+  "/manual",
   "/status",
   "/agents",
   "/perm",
@@ -201,9 +214,34 @@ export interface TuiOptions {
   modelOverride?: string;
   agentModels?: Partial<Record<AgentId, string>>;
   permissionMode?: PermissionMode;
+  executionMode?: ExecutionMode;
   addDirs?: string[];
   agentDiscussion?: boolean;
   discussionRounds?: number;
+}
+
+interface PendingAutoDispatch {
+  rawInput: string;
+  targets: AgentTarget[];
+  prompt: string;
+  discuss: boolean;
+  rounds: number;
+  synthesize: boolean;
+  skills: string[];
+  addDirs: string[];
+}
+
+interface ModeSetupState {
+  step: "choose-mode" | "authorize-dirs";
+  selectedModeIndex: 0 | 1;
+  dirs: string[];
+  selectedDirIndex: number;
+  dirInput: string;
+  dirCursor: number;
+  errorMsg?: string;
+  pendingUnverifiedPath?: string;
+  fromStartup: boolean;
+  pendingDispatch?: PendingAutoDispatch;
 }
 
 interface ModelPickerState {
@@ -252,6 +290,7 @@ export class UnifiedChatTui {
   private modelOverrides: Partial<Record<AgentId, string>> = {};
   private shareContext: boolean;
   private permissionMode: PermissionMode;
+  private executionMode: ExecutionMode;
   private agentDiscussion: boolean;
   private discussionRounds: number;
 
@@ -298,6 +337,7 @@ export class UnifiedChatTui {
   private memoryCompacting = false;
   private availableSkills: SkillInfo[] = [];
   private modelPicker: ModelPickerState | null = null;
+  private modeSetup: ModeSetupState | null = null;
   private pendingApproval: PendingApprovalState | null = null;
   private pendingUserInput: PendingUserInputState | null = null;
   private pendingRateLimitWait: PendingRateLimitWaitState | null = null;
@@ -314,6 +354,8 @@ export class UnifiedChatTui {
     this.activeAgent = opts.initialAgent;
     this.shareContext = opts.config.shareContext;
     this.permissionMode = opts.permissionMode ?? opts.session.permissionMode ?? opts.config.permissionMode;
+    this.executionMode =
+      opts.executionMode ?? opts.session.executionMode ?? opts.config.executionMode ?? "manual";
     this.agentDiscussion = opts.agentDiscussion ?? opts.config.agentDiscussion;
     this.discussionRounds = opts.discussionRounds ?? opts.config.discussionRounds;
     this.availability = detectAllAgents(opts.config);
@@ -333,6 +375,17 @@ export class UnifiedChatTui {
     this.promptHistory = opts.session.messages
       .filter((m) => m.role === "user")
       .map((m) => m.content);
+
+    // Upfront mode selection / directory authorization at session start
+    if (opts.executionMode === "auto") {
+      this.openModeSetup("authorize-dirs", true);
+    } else if (opts.executionMode === "manual") {
+      this.session.executionMode = "manual";
+    } else if (!opts.session.executionMode && !opts.config.executionMode) {
+      this.openModeSetup("choose-mode", true);
+    } else if (this.executionMode === "auto" && !opts.session.autoModeDirsConfirmed) {
+      this.openModeSetup("authorize-dirs", true);
+    }
   }
 
   public async start(): Promise<void> {
@@ -705,7 +758,7 @@ export class UnifiedChatTui {
       const partial = prefix.slice(lead.length).toLowerCase();
       const candidates =
         lead === "--"
-          ? [...AGENT_IDS, "models", "model", "skills", "skill", "perm", "yolo", "read-only", "add-dir", "allow-dir", "discuss", "agent-discussion", "rounds"]
+          ? [...AGENT_IDS, "mode", "auto", "full-automate", "manual", "models", "model", "skills", "skill", "perm", "yolo", "read-only", "add-dir", "allow-dir", "discuss", "agent-discussion", "rounds"]
           : [...AGENT_IDS];
       const matched = candidates.find((id) => id.startsWith(partial) && id !== partial);
       if (matched) {
@@ -910,6 +963,360 @@ export class UnifiedChatTui {
     if (chunk === "s" || chunk === "S") {
       this.applyModelPickerSelection(true);
       return;
+    }
+  }
+
+  private openModeSetup(
+    step: "choose-mode" | "authorize-dirs",
+    fromStartup = false,
+    opts?: { extraDirs?: string[]; pendingDispatch?: PendingAutoDispatch },
+  ): void {
+    const cwdNorm = normalizeDirPath(this.cwd, this.cwd);
+    const promptSuggested = opts?.pendingDispatch
+      ? extractPromptExistingDirs(
+          opts.pendingDispatch.prompt,
+          this.cwd,
+          this.getEffectiveAllowedDirs(opts.extraDirs ?? []),
+        )
+      : [];
+    const initialDirs = Array.from(
+      new Set([
+        ...this.getEffectiveAllowedDirs(opts?.extraDirs ?? []),
+        ...promptSuggested,
+      ]),
+    ).filter((d) => d && d !== cwdNorm);
+    this.modelPicker = null;
+    this.modeSetup = {
+      step,
+      selectedModeIndex: this.executionMode === "auto" ? 1 : 0,
+      dirs: initialDirs,
+      selectedDirIndex: -1,
+      dirInput: "",
+      dirCursor: 0,
+      fromStartup,
+      pendingDispatch: opts?.pendingDispatch,
+    };
+    this.scheduleRender();
+  }
+
+  private activateFullAutomateMode(extraDirs: string[], pendingDispatch?: PendingAutoDispatch): void {
+    const cwdNorm = normalizeDirPath(this.cwd, this.cwd);
+    const cleaned = Array.from(
+      new Set(
+        extraDirs
+          .map((d) => normalizeDirPath(d, this.cwd))
+          .filter((d) => d && d !== cwdNorm),
+      ),
+    );
+    this.session.allowedDirs = cleaned;
+    this.executionMode = "auto";
+    this.session.executionMode = "auto";
+    this.session.autoModeDirsConfirmed = true;
+    saveSession(this.session);
+    this.modeSetup = null;
+
+    const allAuth = getAuthorizedDirectoryList(this.cwd, cleaned);
+    this.setNotice(
+      `⚡ Full Automate mode active (${allAuth.length} authorized ${allAuth.length === 1 ? "dir" : "dirs"}) — agents run freely without permission prompts.`,
+      5000,
+    );
+    this.addSystemMessage(
+      [
+        "**⚡ Full Automate Mode Active**",
+        "",
+        "All agents (Claude, Codex, Agy, Kimi) have full read, write, edit, and shell permissions **without prompting** inside these authorized directories:",
+        ...allAuth.map((d, i) => (i === 0 ? `- \`${d}\` *(workspace · cwd)*` : `- \`${d}\``)),
+        "",
+        "Use `/mode` to edit directories or `/mode manual` to switch back to manual approval mode.",
+      ].join("\n"),
+    );
+    this.scheduleRender();
+
+    if (pendingDispatch) {
+      void this.dispatchTargets(pendingDispatch.targets, pendingDispatch.prompt, {
+        discuss: pendingDispatch.discuss,
+        rounds: pendingDispatch.rounds,
+        synthesize: pendingDispatch.synthesize,
+        skills: pendingDispatch.skills,
+        permissionMode: "full",
+        executionMode: "auto",
+        addDirs: cleaned,
+      });
+    }
+  }
+
+  private handleModeSetupChunk(chunk: string): void {
+    const state = this.modeSetup;
+    if (!state) return;
+
+    if (state.step === "choose-mode") {
+      if (chunk === "\x1b[A" || chunk === "\x1b[B" || chunk === "k" || chunk === "j" || chunk === "\t" || chunk === "\x1b[Z") {
+        state.selectedModeIndex = state.selectedModeIndex === 0 ? 1 : 0;
+        this.scheduleRender();
+        return;
+      }
+      if (chunk === "1" || chunk === "m" || chunk === "M") {
+        this.executionMode = "manual";
+        this.session.executionMode = "manual";
+        saveSession(this.session);
+        this.modeSetup = null;
+        this.setNotice("Mode: Manual (existing interactive permission style). Switch anytime with /mode auto.", 3500);
+        this.scheduleRender();
+        return;
+      }
+      if (chunk === "2" || chunk === "a" || chunk === "A") {
+        state.selectedModeIndex = 1;
+        state.step = "authorize-dirs";
+        state.errorMsg = undefined;
+        this.scheduleRender();
+        return;
+      }
+      if (chunk === "\r" || chunk === "\n") {
+        if (state.selectedModeIndex === 0) {
+          this.executionMode = "manual";
+          this.session.executionMode = "manual";
+          saveSession(this.session);
+          this.modeSetup = null;
+          this.setNotice("Mode: Manual (existing interactive permission style). Switch anytime with /mode auto.", 3500);
+          this.scheduleRender();
+        } else {
+          state.step = "authorize-dirs";
+          state.errorMsg = undefined;
+          this.scheduleRender();
+        }
+        return;
+      }
+      if (chunk === "\x1b" || chunk === "q" || chunk === "Q") {
+        if (state.fromStartup && !this.session.executionMode) {
+          this.executionMode = "manual";
+          this.session.executionMode = "manual";
+          saveSession(this.session);
+        }
+        this.modeSetup = null;
+        this.scheduleRender();
+        return;
+      }
+      if (chunk === "\x03") {
+        if (state.fromStartup) {
+          this.shutdown();
+        } else {
+          this.modeSetup = null;
+          this.scheduleRender();
+        }
+        return;
+      }
+      return;
+    }
+
+    // step === "authorize-dirs"
+    const tryAddCurrentPath = (): void => {
+      const raw = state.dirInput.trim();
+      if (!raw) {
+        this.activateFullAutomateMode(state.dirs, state.pendingDispatch);
+        return;
+      }
+      const cwdNorm = normalizeDirPath(this.cwd, this.cwd);
+      const norm = normalizeDirPath(raw, this.cwd);
+      if (!norm) {
+        state.errorMsg = "Please enter a valid directory path.";
+        this.scheduleRender();
+        return;
+      }
+      if (norm === cwdNorm) {
+        state.dirInput = "";
+        state.dirCursor = 0;
+        state.pendingUnverifiedPath = undefined;
+        state.errorMsg = "Workspace (cwd) is already included by default.";
+        this.scheduleRender();
+        return;
+      }
+      const existing = resolveExistingDir(raw, this.cwd);
+      const target = existing ?? norm;
+      if (state.dirs.includes(target)) {
+        state.dirInput = "";
+        state.dirCursor = 0;
+        state.pendingUnverifiedPath = undefined;
+        state.errorMsg = `Already authorized: ${target}`;
+        this.scheduleRender();
+        return;
+      }
+      if (!existing && state.pendingUnverifiedPath !== norm) {
+        state.pendingUnverifiedPath = norm;
+        state.errorMsg = `Path not found on disk: ${norm} — edit it or press Enter again to authorize anyway.`;
+        this.scheduleRender();
+        return;
+      }
+      state.dirs.push(target);
+      state.dirInput = "";
+      state.dirCursor = 0;
+      state.selectedDirIndex = -1;
+      state.pendingUnverifiedPath = undefined;
+      state.errorMsg = undefined;
+      this.scheduleRender();
+    };
+
+    let i = 0;
+    while (i < chunk.length) {
+      const ch = chunk[i];
+
+      if (ch === "\x1b") {
+        const rest = chunk.slice(i);
+
+        // Bracketed paste (supports dragging/dropping folders from Finder)
+        if (rest.startsWith("\x1b[200~")) {
+          const endIdx = rest.indexOf("\x1b[201~", 6);
+          const rawPaste = endIdx !== -1 ? rest.slice(6, endIdx) : rest.slice(6);
+          const clean = rawPaste.replace(/[\r\n]+/g, " ").trim();
+          if (clean) {
+            state.dirInput =
+              state.dirInput.slice(0, state.dirCursor) + clean + state.dirInput.slice(state.dirCursor);
+            state.dirCursor += clean.length;
+            state.pendingUnverifiedPath = undefined;
+            state.errorMsg = undefined;
+            this.scheduleRender();
+          }
+          i += endIdx !== -1 ? endIdx + 6 : rest.length;
+          continue;
+        }
+
+        const mouse = parseMouseSequence(rest);
+        if (mouse) {
+          i += mouse.length;
+          continue;
+        }
+
+        const csi = rest.match(/^\x1b\[([0-9;]*[A-Za-z~])/);
+        if (csi) {
+          const seq = csi[1];
+          if (seq === "A" && state.dirs.length > 0) {
+            state.selectedDirIndex =
+              state.selectedDirIndex <= 0 ? state.dirs.length - 1 : state.selectedDirIndex - 1;
+          } else if (seq === "B" && state.dirs.length > 0) {
+            state.selectedDirIndex =
+              state.selectedDirIndex >= state.dirs.length - 1 ? 0 : state.selectedDirIndex + 1;
+          } else if (seq === "D") {
+            if (state.dirCursor > 0) state.dirCursor--;
+          } else if (seq === "C") {
+            if (state.dirCursor < state.dirInput.length) state.dirCursor++;
+          } else if (seq === "H" || seq === "1~") {
+            state.dirCursor = 0;
+          } else if (seq === "F" || seq === "4~") {
+            state.dirCursor = state.dirInput.length;
+          } else if (seq === "3~") {
+            if (state.dirInput.length === 0 && state.selectedDirIndex >= 0 && state.selectedDirIndex < state.dirs.length) {
+              state.dirs.splice(state.selectedDirIndex, 1);
+              state.selectedDirIndex = Math.min(state.selectedDirIndex, state.dirs.length - 1);
+            } else if (state.dirCursor < state.dirInput.length) {
+              state.dirInput =
+                state.dirInput.slice(0, state.dirCursor) + state.dirInput.slice(state.dirCursor + 1);
+              state.pendingUnverifiedPath = undefined;
+            }
+          }
+          this.scheduleRender();
+          i += csi[0].length;
+          continue;
+        }
+
+        // Plain Esc: return to choose-mode or cancel (restoring queued prompt if any)
+        if (state.fromStartup) {
+          state.step = "choose-mode";
+          state.errorMsg = undefined;
+          this.scheduleRender();
+        } else {
+          if (state.pendingDispatch) {
+            this.input = state.pendingDispatch.rawInput;
+            this.cursor = this.input.length;
+            this.setNotice("Cancelled Full Automate setup — your prompt is preserved in the input box.", 3500);
+          }
+          this.modeSetup = null;
+          this.scheduleRender();
+        }
+        return;
+      }
+
+      if (ch === "\x03") {
+        if (state.fromStartup) {
+          this.shutdown();
+        } else {
+          if (state.pendingDispatch) {
+            this.input = state.pendingDispatch.rawInput;
+            this.cursor = this.input.length;
+          }
+          this.modeSetup = null;
+          this.scheduleRender();
+        }
+        return;
+      }
+
+      // Ctrl+S: confirm & start Full Automate immediately
+      if (ch === "\x13") {
+        this.activateFullAutomateMode(state.dirs, state.pendingDispatch);
+        return;
+      }
+
+      // Ctrl+V: paste directory path from clipboard
+      if (ch === "\x16") {
+        const clip = readFromClipboard();
+        if (clip) {
+          const clean = clip.replace(/[\r\n]+/g, " ").trim();
+          state.dirInput =
+            state.dirInput.slice(0, state.dirCursor) + clean + state.dirInput.slice(state.dirCursor);
+          state.dirCursor += clean.length;
+          state.pendingUnverifiedPath = undefined;
+          state.errorMsg = undefined;
+          this.scheduleRender();
+        }
+        i++;
+        continue;
+      }
+
+      // Ctrl+U: clear path input
+      if (ch === "\x15") {
+        state.dirInput = "";
+        state.dirCursor = 0;
+        state.pendingUnverifiedPath = undefined;
+        state.errorMsg = undefined;
+        this.scheduleRender();
+        i++;
+        continue;
+      }
+
+      if (ch === "\r" || ch === "\n") {
+        tryAddCurrentPath();
+        return;
+      }
+
+      if (ch === "\x7f" || ch === "\b") {
+        if (state.dirCursor > 0) {
+          state.dirInput =
+            state.dirInput.slice(0, state.dirCursor - 1) + state.dirInput.slice(state.dirCursor);
+          state.dirCursor--;
+          state.pendingUnverifiedPath = undefined;
+          state.errorMsg = undefined;
+          this.scheduleRender();
+        } else if (
+          state.dirInput.length === 0 &&
+          state.selectedDirIndex >= 0 &&
+          state.selectedDirIndex < state.dirs.length
+        ) {
+          state.dirs.splice(state.selectedDirIndex, 1);
+          state.selectedDirIndex = Math.min(state.selectedDirIndex, state.dirs.length - 1);
+          this.scheduleRender();
+        }
+        i++;
+        continue;
+      }
+
+      if (ch >= " ") {
+        state.dirInput =
+          state.dirInput.slice(0, state.dirCursor) + ch + state.dirInput.slice(state.dirCursor);
+        state.dirCursor += ch.length;
+        state.selectedDirIndex = -1;
+        state.pendingUnverifiedPath = undefined;
+        state.errorMsg = undefined;
+        this.scheduleRender();
+      }
+      i++;
     }
   }
 
@@ -1452,6 +1859,10 @@ export class UnifiedChatTui {
       this.handleUserInputChunk(chunk);
       return;
     }
+    if (this.modeSetup) {
+      this.handleModeSetupChunk(chunk);
+      return;
+    }
     if (this.modelPicker) {
       this.handleModelPickerChunk(chunk);
       return;
@@ -1876,11 +2287,23 @@ export class UnifiedChatTui {
           parsed.modelOverride,
         );
       }
+      if (parsed.executionMode === "auto") {
+        if (parsed.addDirs.length > 0) {
+          this.grantSessionDirs(parsed.addDirs);
+        }
+        this.openModeSetup("authorize-dirs", false);
+        return;
+      }
+      if (parsed.executionMode === "manual") {
+        this.executionMode = "manual";
+        this.session.executionMode = "manual";
+      }
       saveSession(this.session);
       const activeMod = this.modelOverrides[this.activeAgent];
       const modSuffix = activeMod ? ` (model: ${activeMod})` : "";
+      const modeSuffix = parsed.executionMode ? ` · mode: ${this.executionMode}` : "";
       this.setNotice(
-        `Active agent: --${this.activeAgent} (${AGENT_META[this.activeAgent].label})${modSuffix}`,
+        `Active agent: --${this.activeAgent} (${AGENT_META[this.activeAgent].label})${modSuffix}${modeSuffix}`,
         2500,
       );
       return;
@@ -1937,12 +2360,39 @@ export class UnifiedChatTui {
       );
     }
 
+    // If the user included --full-automate / --auto on this turn or discussion and hasn't authorized
+    // directories for Full Automate yet in this session, prompt upfront before dispatching!
+    if (
+      parsed.executionMode === "auto" &&
+      (this.executionMode !== "auto" || !this.session.autoModeDirsConfirmed)
+    ) {
+      this.openModeSetup("authorize-dirs", false, {
+        extraDirs: parsed.addDirs,
+        pendingDispatch: {
+          rawInput: trimmed,
+          targets,
+          prompt: parsed.prompt,
+          discuss: useDiscuss && targets.length >= 2,
+          rounds,
+          synthesize: !parsed.noSynthesis,
+          skills: parsed.skills,
+          addDirs: parsed.addDirs,
+        },
+      });
+      return;
+    }
+
+    if (parsed.executionMode === "auto" && parsed.addDirs.length > 0) {
+      this.grantSessionDirs(parsed.addDirs);
+    }
+
     await this.dispatchTargets(targets, parsed.prompt, {
       discuss: useDiscuss && targets.length >= 2,
       rounds,
       synthesize: !parsed.noSynthesis,
       skills: parsed.skills,
       permissionMode: parsed.permissionMode ?? this.permissionMode,
+      executionMode: parsed.executionMode ?? this.executionMode,
       addDirs: parsed.addDirs,
     });
   }
@@ -1977,6 +2427,7 @@ export class UnifiedChatTui {
             "- `Ctrl+C` / `Esc`: cancel active streaming response without quitting",
             "",
             "**Slash Commands:**",
+            "- `/mode [auto|manual|status|save]` — switch between **Full Automate** (authorize directories upfront, then zero permission prompts) and **Manual** (existing interactive approval style); shortcuts `/auto`, `/manual`",
             "- `/perm [read-only|edit|full]` — control headless tool permissions across all CLIs (`edit` allows file writes; `full`/`--yolo` also allows shell commands like `cp`, `pdflatex`, `npm test`)",
             "- `/allow [list|<dir>|remove <dir>|clear]` — grant read/write access to external directories outside cwd (passed as `--add-dir` to Claude, Codex & Agy); agents requesting external paths mid-discussion also trigger a live `[Y]/[A]/[N]` approval prompt",
             "- **Live Option Picker & Mid-Discussion Steering:** When an agent offers choices (`basic`/`standard`/...) or asks to confirm before proceeding, `mcli` pauses between rounds with an interactive option picker (`↑`/`↓` or `1`–`9` + optional note + `Enter`) and resumes immediately without cancelling. You can also type a note + `Enter` while a discussion is streaming to queue guidance for the next round!",
@@ -2000,6 +2451,58 @@ export class UnifiedChatTui {
           ].join("\n"),
         );
         return;
+
+      case "mode":
+      case "auto":
+      case "automate":
+      case "full-automate":
+      case "manual": {
+        const rawArg =
+          cmd === "auto" || cmd === "automate" || cmd === "full-automate"
+            ? "auto"
+            : cmd === "manual"
+              ? "manual"
+              : args.trim();
+        const sub = rawArg.toLowerCase();
+        if (!sub) {
+          this.openModeSetup("choose-mode", false);
+          return;
+        }
+        if (sub === "status" || sub === "show") {
+          const authDirs = getAuthorizedDirectoryList(this.cwd, this.getEffectiveAllowedDirs());
+          this.addSystemMessage(
+            [
+              `**Execution Mode:** ${this.executionMode === "auto" ? "`Full Automate (auto)`" : "`Manual (manual)`"}`,
+              "",
+              "**Authorized Directories:**",
+              ...authDirs.map((d, idx) => (idx === 0 ? `- \`${d}\` *(workspace · cwd)*` : `- \`${d}\``)),
+              "",
+              "Use `/mode` to switch modes, `/mode auto` to configure directories & enable Full Automate, `/mode manual` for manual approvals, or `/mode save` to save as global default.",
+            ].join("\n"),
+          );
+          return;
+        }
+        if (sub === "save") {
+          this.config.executionMode = this.executionMode;
+          const savedPath = saveConfig(this.config);
+          this.setNotice(`Saved default mode "${this.executionMode}" to ${savedPath}`, 3500);
+          return;
+        }
+        const parsedMode = parseExecutionModeValue(rawArg);
+        if (parsedMode === "auto") {
+          this.openModeSetup("authorize-dirs", false);
+          return;
+        }
+        if (parsedMode === "manual") {
+          this.executionMode = "manual";
+          this.session.executionMode = "manual";
+          saveSession(this.session);
+          this.setNotice("Switched to Manual mode (existing interactive permission style).", 3500);
+          return;
+        }
+        this.setNotice("Usage: /mode [auto | manual | status | save]");
+        return;
+      }
 
       case "yolo": {
         this.permissionMode = "full";
@@ -2635,6 +3138,7 @@ export class UnifiedChatTui {
       synthesize: boolean;
       skills?: string[];
       permissionMode?: PermissionMode;
+      executionMode?: ExecutionMode;
       addDirs?: string[];
     },
   ): Promise<void> {
@@ -2690,11 +3194,14 @@ export class UnifiedChatTui {
     }, 90);
 
     const effectiveLimits = getEffectiveContextConfig(this.config, this.shareContext);
-    const activePerm = discussionOpts.permissionMode ?? this.permissionMode;
+    const turnExecutionMode: ExecutionMode = discussionOpts.executionMode ?? this.executionMode;
+    const activePerm: PermissionMode =
+      turnExecutionMode === "auto" ? "full" : (discussionOpts.permissionMode ?? this.permissionMode);
     const effectiveConfig: McliConfig = {
       ...this.config,
       ...effectiveLimits,
       permissionMode: activePerm,
+      executionMode: turnExecutionMode,
       agentDiscussion: this.agentDiscussion,
       discussionRounds: discussionOpts.rounds,
     };
@@ -2725,6 +3232,7 @@ export class UnifiedChatTui {
           skills: activeSkills,
           allowedDirs: turnAllowedDirs,
           allowedTools: turnAllowedTools,
+          executionMode: turnExecutionMode,
           cwd: this.cwd,
           config: effectiveConfig,
           rounds: discussionOpts.rounds,
@@ -2889,7 +3397,13 @@ export class UnifiedChatTui {
             }),
             activeSkills,
           );
-          const fullPrompt = extraPromptSuffix ? `${basePrompt}\n\n${extraPromptSuffix}` : basePrompt;
+          const withSuffix = extraPromptSuffix ? `${basePrompt}\n\n${extraPromptSuffix}` : basePrompt;
+          const fullPrompt = prependExecutionModePolicy(
+            withSuffix,
+            turnExecutionMode,
+            this.cwd,
+            allowedDirs,
+          );
           const rawPrompt = extraPromptSuffix ? `${userPrompt}\n\n${extraPromptSuffix}` : userPrompt;
 
           const res = await adapter.run({
@@ -2903,6 +3417,7 @@ export class UnifiedChatTui {
             cwd: this.cwd,
             model: target.model,
             permissionMode: permMode,
+            executionMode: turnExecutionMode,
             allowedDirs,
             allowedTools,
             sessionId: this.session.agentSessions[target.agent],
@@ -3001,6 +3516,7 @@ export class UnifiedChatTui {
               agent: results[idx].target.agent,
             });
             if (!detected) break;
+            if (turnExecutionMode === "auto" && detected.requestedDirs.length === 0) break;
 
             const alreadyCovered =
               detected.requestedDirs.every((d) => sessionApprovedDirs.includes(d)) &&
@@ -3054,10 +3570,39 @@ export class UnifiedChatTui {
         }
 
         // Check for clarifying option lists / confirmation questions and let user pick & immediately continue
+        // (In Full Automate mode, auto-continue autonomously instead of pausing for confirmation)
         for (let idx = 0; idx < results.length; idx++) {
           if (controller.signal.aborted || results[idx].res.aborted) continue;
           const question = detectUserQuestion(results[idx].res.text);
           if (!question) continue;
+
+          if (turnExecutionMode === "auto") {
+            const unapprovedDirs = detectPermissionRequest({
+              text: results[idx].res.text,
+              error: results[idx].res.error,
+              permissionDenials: results[idx].res.permissionDenials,
+              cwd: this.cwd,
+              alreadyAllowedDirs: sessionApprovedDirs,
+              alreadyAllowedTools: sessionApprovedTools,
+              currentPerm: "full",
+              agent: results[idx].target.agent,
+            });
+            if (unapprovedDirs && unapprovedDirs.requestedDirs.length > 0) continue;
+
+            const autoDirective =
+              "Full Automate mode is active. Do not pause for confirmation or checklists — proceed autonomously with the recommended/best approach strictly within the authorized directories and complete the task.";
+            const extraSuffix = `Your previous message paused to ask:\n${results[idx].res.text.trim()}\n\n<user_decision>\n${autoDirective}\n</user_decision>`;
+            results[idx] = await runSingleTarget(
+              results[idx].target,
+              idx,
+              sessionApprovedDirs,
+              sessionApprovedTools,
+              "full",
+              true,
+              extraSuffix,
+            );
+            continue;
+          }
 
           const response = await this.requestUserInput({
             agent: results[idx].target.agent,
@@ -3187,18 +3732,18 @@ export class UnifiedChatTui {
     const msgCount = this.session.messages.filter((m) => m.role !== "system").length;
     const activeModel = this.modelOverrides[this.activeAgent] ?? this.config.agents[this.activeAgent]?.model;
     const modelPart = activeModel ? `  •  model: ${activeModel}` : "  •  model: default";
-    const permPart = `  •  perm: ${this.permissionMode}`;
     const allowedCount = this.getEffectiveAllowedDirs().length;
-    const dirsPart = allowedCount > 0 ? `  •  dirs: +${allowedCount}` : "";
+    const totalAuthDirs = 1 + allowedCount;
+    const modePart =
+      this.executionMode === "auto"
+        ? `  •  ${style(`⚡ FULL AUTO (${totalAuthDirs} ${totalAuthDirs === 1 ? "dir" : "dirs"})`, BOLD, FG.brightGreen)}`
+        : `  •  mode: manual  •  perm: ${this.permissionMode}${allowedCount > 0 ? `  •  dirs: +${allowedCount}` : ""}`;
     const discPart = this.agentDiscussion ? `  •  discuss: on (${this.discussionRounds}r)` : "";
     const pinnedSkills = this.session.pinnedSkills ?? [];
     const skillPart = pinnedSkills.length > 0 ? `  •  skills: ${pinnedSkills.join(",")}` : "";
     const ctxPart = `context: ${this.shareContext ? "on" : "off"} (${msgCount} msgs)`;
     const row2 = truncateVisible(
-      style(
-        ` dir: ${dirName}  •  session: ${this.session.name}  •  ${ctxPart}${modelPart}${permPart}${dirsPart}${discPart}${skillPart}  •  /help`,
-        DIM,
-      ),
+      `${style(` dir: ${dirName}  •  session: ${this.session.name}  •  ${ctxPart}${modelPart}`, DIM)}${modePart}${style(`${discPart}${skillPart}  •  /mode  •  /help`, DIM)}`,
       cols,
     );
 
@@ -3351,6 +3896,189 @@ export class UnifiedChatTui {
       lines.push("");
     }
 
+    return lines;
+  }
+
+  private buildModeSetupLines(cols: number, viewportHeight: number): string[] {
+    const state = this.modeSetup;
+    if (!state) return [];
+    const innerWidth = Math.max(24, Math.min(cols - 6, 76));
+    const rule = "  " + style("─".repeat(innerWidth), DIM, FG.gray);
+
+    if (state.step === "choose-mode") {
+      const options: Array<{ title: string; subtitle: string; badge: string }> = [
+        {
+          title: "[1] Manual",
+          badge: "existing style",
+          subtitle: "Asks before accessing external dirs, running shell escalations, or answering checklists.",
+        },
+        {
+          title: "[2] Full Automate",
+          badge: "zero prompts inside approved dirs",
+          subtitle: "Approve target directories upfront, then all agents work freely inside them without permission.",
+        },
+      ];
+
+      const lines: string[] = [
+        "",
+        `  ${style("Execution Mode", BOLD, FG.brightWhite)}  ${style("(change anytime with /mode)", DIM)}`,
+        rule,
+        "",
+        `  ${style("Choose how agents should run in this session:", FG.white)}`,
+        "",
+      ];
+
+      options.forEach((opt, idx) => {
+        const selected = state.selectedModeIndex === idx;
+        const accentBg = idx === 1 ? BG.green : BG.cyan;
+        const accentFg = idx === 1 ? FG.brightGreen : FG.brightCyan;
+        if (selected) {
+          lines.push(
+            "  " +
+              truncateVisible(
+                `${accentBg}${FG.black}${BOLD} ▸ ${opt.title}  (${opt.badge}) ${RESET}`,
+                cols - 4,
+              ),
+          );
+          lines.push(
+            "    " + truncateVisible(style(opt.subtitle, FG.brightWhite), cols - 6),
+          );
+        } else {
+          lines.push(
+            "  " +
+              truncateVisible(
+                `   ${style(opt.title, BOLD, accentFg)}  ${style(`(${opt.badge})`, DIM)}`,
+                cols - 4,
+              ),
+          );
+          lines.push(
+            "    " + truncateVisible(style(opt.subtitle, DIM), cols - 6),
+          );
+        }
+        lines.push("");
+      });
+
+      lines.push(
+        "  " +
+          style(
+            "↑/↓ or 1/2: choose  •  Enter: continue  •  Esc: Manual",
+            DIM,
+            FG.cyan,
+          ),
+      );
+      lines.push("");
+      return lines;
+    }
+
+    // step === "authorize-dirs"
+    const pending = state.pendingDispatch;
+    const pendingLine = pending
+      ? `  ${style("Queued:", BOLD, FG.brightCyan)} ${style(
+          `${pending.targets.map((t) => formatTargetLabel(t)).join(pending.discuss ? " ↔ " : " + ")}${pending.discuss ? " (Discussion)" : ""} — "${pending.prompt.slice(0, 48)}${pending.prompt.length > 48 ? "…" : ""}"`,
+          DIM,
+        )}`
+      : undefined;
+    const lines: string[] = [
+      "",
+      `  ${style("⚡ Full Automate — Authorize Directories", BOLD, FG.brightGreen)}`,
+      rule,
+      ...(pendingLine ? [truncateVisible(pendingLine, cols - 2)] : []),
+      "",
+      "  " +
+        truncateVisible(
+          style(
+            "All agents (Claude, Codex, Agy, Kimi) will have full read/write/shell access",
+            FG.white,
+          ),
+          cols - 4,
+        ),
+      "  " +
+        truncateVisible(
+          style(
+            "ONLY inside the directories below — with zero permission prompts:",
+            FG.white,
+          ),
+          cols - 4,
+        ),
+      "",
+      "  " +
+        truncateVisible(
+          `  ${style("✓", BOLD, FG.brightGreen)} ${style(this.cwd, BOLD, FG.brightWhite)} ${style("(workspace · cwd)", DIM)}`,
+          cols - 4,
+        ),
+    ];
+
+    const maxExtraRows = Math.max(2, viewportHeight - 15);
+    const visibleDirs = state.dirs.slice(0, maxExtraRows);
+    visibleDirs.forEach((dir, idx) => {
+      const exists = Boolean(resolveExistingDir(dir, this.cwd));
+      const missingTag = exists ? "" : " [not found yet]";
+      const isSelected = state.selectedDirIndex === idx;
+      if (isSelected) {
+        lines.push(
+          "  " +
+            truncateVisible(
+              `${BG.yellow}${FG.black}${BOLD} ▸ ✓ ${dir}${missingTag}  (Backspace/Del to remove) ${RESET}`,
+              cols - 4,
+            ),
+        );
+      } else {
+        lines.push(
+          "  " +
+            truncateVisible(
+              `  ${style("✓", BOLD, FG.brightGreen)} ${style(dir, FG.brightWhite)}${missingTag ? style(missingTag, DIM, FG.yellow) : ""}`,
+              cols - 4,
+            ),
+        );
+      }
+    });
+    if (state.dirs.length > visibleDirs.length) {
+      lines.push("  " + style(`  … +${state.dirs.length - visibleDirs.length} more directory(ies)`, DIM));
+    }
+
+    lines.push("");
+    const beforeCur = state.dirInput.slice(0, state.dirCursor);
+    const afterCur = state.dirInput.slice(state.dirCursor);
+    const inputDisplay =
+      state.dirInput.length > 0
+        ? `${style(beforeCur, FG.brightWhite)}${style("█", FG.brightGreen)}${style(afterCur, FG.brightWhite)}`
+        : `${style("█", FG.brightGreen)} ${style("(paste or type extra directory path, or press Enter to start)", DIM)}`;
+    lines.push(
+      "  " +
+        truncateVisible(
+          `${style("Add directory:", BOLD, FG.brightCyan)} ${inputDisplay}`,
+          cols - 4,
+        ),
+    );
+
+    if (state.errorMsg) {
+      lines.push("  " + truncateVisible(style(`⚠ ${state.errorMsg}`, FG.brightYellow), cols - 4));
+    }
+
+    lines.push("");
+    lines.push(
+      "  " +
+        truncateVisible(
+          style(
+            "Enter on path: add dir  •  Enter (empty) or Ctrl+S: confirm & start Full Automate",
+            DIM,
+            FG.brightGreen,
+          ),
+          cols - 4,
+        ),
+    );
+    lines.push(
+      "  " +
+        truncateVisible(
+          style(
+            "↑/↓ + Backspace/Del: remove dir  •  Cmd+V/Ctrl+V: paste path  •  Esc: back",
+            DIM,
+            FG.cyan,
+          ),
+          cols - 4,
+        ),
+    );
+    lines.push("");
     return lines;
   }
 
@@ -3712,7 +4440,7 @@ export class UnifiedChatTui {
     }
 
     let out = raw.replace(
-      /(^|\s)(--agent\s+discussion|--agent-discussion|--discuss(?:ion)?|--no-discuss(?:ion)?|--debate|--models|--skills|--skill(?:=\S+|\s+\S+)?|--perm(?:issions?)?(?:=\S+|\s+\S+)?|--yolo|--full-auto|--read-only|--allow-edits|--add-dir(?:=\S+|\s+\S+)?|--allow-dir(?:=\S+|\s+\S+)?|--no-synthesis|--rounds(?:=\d+|\s+\d+)?)(?=\s|$)/gi,
+      /(^|\s)(--agent\s+discussion|--agent-discussion|--discuss(?:ion)?|--no-discuss(?:ion)?|--debate|--models|--skills|--skill(?:=\S+|\s+\S+)?|--mode(?:=\S+|\s+\S+)?|--full-automate|--automate|--auto|--manual|--perm(?:issions?)?(?:=\S+|\s+\S+)?|--yolo|--full-auto|--read-only|--allow-edits|--add-dir(?:=\S+|\s+\S+)?|--allow-dir(?:=\S+|\s+\S+)?|--no-synthesis|--rounds(?:=\d+|\s+\d+)?)(?=\s|$)/gi,
       (_m, lead: string, flag: string) => `${lead}${style(flag, FG.brightCyan, BOLD)}`,
     );
 
@@ -3750,25 +4478,28 @@ export class UnifiedChatTui {
     const viewportHeight = Math.max(4, rows - headerLines.length - footerHeight);
     this.lastViewportHeight = viewportHeight;
 
-    const contentLines = this.modelPicker
-      ? this.buildModelPickerLines(cols, viewportHeight)
-      : this.buildConversationLines(cols);
+    const isOverlay = Boolean(this.modeSetup || this.modelPicker);
+    const contentLines = this.modeSetup
+      ? this.buildModeSetupLines(cols, viewportHeight)
+      : this.modelPicker
+        ? this.buildModelPickerLines(cols, viewportHeight)
+        : this.buildConversationLines(cols);
     this.lastTotalLines = contentLines.length;
     this.lastPlainLines = contentLines.map((l) => stripAnsi(truncateVisible(l, cols)));
 
-    const effectiveScroll = this.modelPicker ? 0 : this.scrollOffset;
+    const effectiveScroll = isOverlay ? 0 : this.scrollOffset;
     const maxScroll = Math.max(0, contentLines.length - viewportHeight);
-    if (!this.modelPicker && this.scrollOffset > maxScroll) {
+    if (!isOverlay && this.scrollOffset > maxScroll) {
       this.scrollOffset = maxScroll;
     }
 
-    const endIdx = this.modelPicker
+    const endIdx = isOverlay
       ? Math.min(contentLines.length, viewportHeight)
       : contentLines.length - effectiveScroll;
-    const startIdx = this.modelPicker ? 0 : Math.max(0, endIdx - viewportHeight);
+    const startIdx = isOverlay ? 0 : Math.max(0, endIdx - viewportHeight);
     this.lastStartIdx = startIdx;
 
-    const normSel = !this.modelPicker && this.selection ? normalizeSelection(this.selection) : null;
+    const normSel = !isOverlay && this.selection ? normalizeSelection(this.selection) : null;
     const visibleLines = contentLines.slice(startIdx, endIdx).map((rawLine, idx) => {
       const absLine = startIdx + idx;
       const truncated = truncateVisible(rawLine, cols);
@@ -3798,6 +4529,10 @@ export class UnifiedChatTui {
         ? style(" ⚠ Approval Required — press Y / A / N ", FG.brightYellow, BOLD)
       : this.pendingUserInput
         ? style(" ❓ Choose Option / Reply — Enter to continue, Esc to skip ", FG.brightCyan, BOLD)
+        : this.modeSetup
+          ? this.modeSetup.step === "choose-mode"
+            ? style(" Select Execution Mode (1: Manual · 2: Full Automate) ", FG.brightGreen, BOLD)
+            : style(" Full Automate — Authorize Directories ", FG.brightGreen, BOLD)
         : this.modelPicker
           ? style(` Selecting model for --${this.modelPicker.agent} `, agentFg(this.modelPicker.agent))
           : this.activeController
@@ -3862,6 +4597,14 @@ export class UnifiedChatTui {
           : " ↑/↓ or 1-N: pick option  •  Type: add confirmation/note  •  Enter: send & continue  •  Esc: skip  •  Wheel/PgUp: scroll",
         FG.brightCyan,
       );
+    } else if (this.modeSetup) {
+      hintText =
+        this.modeSetup.step === "choose-mode"
+          ? style(" ↑/↓ or 1/2: choose mode  •  Enter: continue  •  Esc: Manual", FG.brightGreen)
+          : style(
+              " Type/paste dir + Enter: add  •  Empty Enter / Ctrl+S: start Full Automate  •  ↑/↓+Del: remove  •  Esc: back",
+              FG.brightGreen,
+            );
     } else if (this.modelPicker) {
       hintText = style(
         " ↑/↓: move  •  Tab/←/→: agent  •  Enter: apply  •  S: save default  •  Esc: close",
@@ -3897,7 +4640,7 @@ export class UnifiedChatTui {
     // Position real terminal cursor inside the input row (hide while model picker or modal banner is open)
     const inputRowIndex = headerLines.length + viewportHeight + modalLines.length + 2; // 1-based row
     this.lastInputRowIndex = inputRowIndex;
-    if (!this.modelPicker && !this.pendingApproval && !this.pendingUserInput && !this.pendingRateLimitWait) {
+    if (!this.modeSetup && !this.modelPicker && !this.pendingApproval && !this.pendingUserInput && !this.pendingRateLimitWait) {
       const cursorCol = Math.min(cols, prefixPlain.length + (this.cursor - windowStart) + 1);
       out += `\x1b[${inputRowIndex};${cursorCol}H\x1b[?25h`;
     }

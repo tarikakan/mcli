@@ -1,4 +1,5 @@
 import { resolveBinary } from "../config.ts";
+import { filterExistingDirs } from "../permissions.ts";
 import type { AgentAdapter, AgentAvailability, AgentConfig, AgentRunResult, RunAgentOptions } from "../types.ts";
 import { expandArgTemplate, runCliProcess } from "./process.ts";
 
@@ -52,8 +53,26 @@ export const kimiAdapter: AgentAdapter = {
       if (model) {
         args.push("--model", model);
       }
-      if (opts.config.extraArgs?.length) {
-        args.push(...opts.config.extraArgs);
+      const extra = opts.config.extraArgs ?? [];
+      const hasPermFlag = extra.some(
+        (a) => a === "--yolo" || a === "-y" || a === "--auto" || a === "--plan",
+      );
+      if (!hasPermFlag && opts.permissionMode) {
+        if (opts.permissionMode === "read-only") {
+          args.push("--plan");
+        } else if (opts.permissionMode === "edit") {
+          args.push("--auto");
+        } else if (opts.permissionMode === "full") {
+          args.push("--yolo");
+        }
+      }
+      if (opts.allowedDirs?.length) {
+        for (const dir of filterExistingDirs(opts.allowedDirs, opts.cwd)) {
+          args.push("--add-dir", dir);
+        }
+      }
+      if (extra.length) {
+        args.push(...extra);
       }
     }
 
